@@ -1,15 +1,15 @@
 package dev.capturekit.capture
 
 /**
- * Feature switches (issue #6, ADR 0032; generalises the U11-A debug overrides). The default build shows only features
- * that passed on the phone (docs/DEVICE_TEST_LOG.md); everything else is OFF here and can be switched on in a
- * debuggable build only: `adb shell setprop debug.capturekit.<name> 1` (0 forces off), then force-stop the app
+ * Feature switches (issue #6, ADR 0032; generalises the U11-A debug overrides). Object masks, the detector and the recalibration
+ * card are on since ADR 0038; guidance and voice commands are user switches in Settings. A debuggable build can override
+ * each one: `adb shell setprop debug.capturekit.<name> 1` (0 forces off), then force-stop the app
  * (the host reads the properties once per process). An unset, blank or junk value keeps the default.
  *  - `guidance`: navigation / progress prompts, live room card, weak-wall review sheet, review room drawing
  *  - `detector`: 2D detector, camera boxes chip, object labels, review "Found" counts (supersedes ADR 0030 "on")
  *  - `voice_commands`: push-to-talk mic chip, VoiceController, StateAnswers
  *  - `recalibrate_card`: the issue #1 recalibration card (the core keyframe pause always stays)
- *  - `segmentation`: issue #8 camera mask overlay + Masks chip (also needs the packaged SAM 2.1 model files)
+ *  - `segmentation`: live instance masks over the camera (also needs the packaged RF-DETR-Seg files, ADR 0038)
  *  - `understanding 0|1|2`: core `guide.understanding` override (unchanged from U11-A)
  *  - `record_imu`: research only, keep the IMU channels in the bundle (ADR 0034; the default bundle is lean)
  *  - `sensor_check`: pre-scan hold-still IMU check + fresh ARCore session before Start (ADR 0035, H39)
@@ -37,11 +37,11 @@ object FeatureFlags {
     /** Resolved switches for one process. [DEFAULTS] = release build or no property set. */
     data class Flags(
         val understanding: Int? = null,
-        val detector: Boolean = false,
+        val detector: Boolean = true,
         val guidance: Boolean = false,
         val voiceCommands: Boolean = false,
-        val recalibrateCard: Boolean = false,
-        val segmentation: Boolean = false,
+        val recalibrateCard: Boolean = true,
+        val segmentation: Boolean = true,
         /** Research only (ADR 0034): keep /imu/gyro and /imu/accel in the bundle. Off = the lean bundle. */
         val recordImu: Boolean = false,
         /** ADR 0035: hold-still sensor check before the scan starts. */
@@ -106,7 +106,7 @@ object FeatureFlags {
     /** 0 = off, 1 = objects, 2 = objects + gap steering (core `guide.understanding`); null = property unset / blank / junk / out of range. */
     fun understandingLevel(raw: String?): Int? = raw?.trim()?.toIntOrNull()?.takeIf { it in 0..2 }
 
-    /** The detector is off unless the property is exactly "1" (ADR 0032; it still needs the packaged model). */
+    /** The detector's switch; it still needs the packaged model. */
     fun detectorOn(raw: String?): Boolean = switchOn(raw, Flags.DEFAULTS.detector)
 
     /** Show / speak / vibrate an instruction of core [type]: always with [guidance], else only the [SAFETY_INSTRUCTIONS]. */

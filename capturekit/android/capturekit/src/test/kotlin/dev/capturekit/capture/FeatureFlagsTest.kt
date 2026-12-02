@@ -18,11 +18,10 @@ class FeatureFlagsTest {
         assertNull(FeatureFlags.understandingLevel("-1"))
     }
 
-    /** ADR 0032 (supersedes ADR 0030 "detector default on"): the detector is OFF unless the property is exactly "1". */
-    @Test fun detectorIsOffByDefaultAndOnlyOneTurnsItOn() {
-        assertFalse(FeatureFlags.detectorOn(null)); assertFalse(FeatureFlags.detectorOn("")); assertTrue(FeatureFlags.detectorOn("1"))
-        assertTrue(FeatureFlags.detectorOn(" 1\n")); assertFalse(FeatureFlags.detectorOn("true")); assertFalse(FeatureFlags.detectorOn("junk"))
-        assertFalse(FeatureFlags.detectorOn("0")); assertFalse(FeatureFlags.detectorOn(" 0\n"))
+    /** ADR 0038 (supersedes the OFF default of ADR 0032): the detector is on unless the property is exactly "0". */
+    @Test fun detectorIsOnByDefaultAndOnlyZeroTurnsItOff() {
+        for (on in listOf(null, "", "1", " 1\n", "true", "junk")) assertTrue(FeatureFlags.detectorOn(on))
+        for (off in listOf("0", " 0\n")) assertFalse(FeatureFlags.detectorOn(off))
     }
 
     @Test fun switchParsingKeepsTheDefaultForUnsetBlankOrJunk() {
@@ -35,9 +34,9 @@ class FeatureFlagsTest {
         }
     }
 
-    @Test fun defaultsAreAllOffWithoutAnyProperty() {
+    @Test fun defaultsWithoutAnyProperty() {
         val d = FeatureFlags.Flags.DEFAULTS
-        assertFalse(d.guidance); assertFalse(d.detector); assertFalse(d.voiceCommands); assertFalse(d.recalibrateCard); assertFalse(d.segmentation)
+        assertFalse(d.guidance); assertFalse(d.voiceCommands); assertTrue(d.detector); assertTrue(d.recalibrateCard); assertTrue(d.segmentation)
         assertFalse(d.recordImu)   // lean bundle by default (ADR 0034)
         assertFalse(d.sensorCheck) // ADR 0035: off until H39 passes
         assertNull(d.understanding)
@@ -96,17 +95,14 @@ class FeatureFlagsTest {
     }
 
     /**
-     * Brief step 3: with the default flags (detector off, no understanding override) the session config has no
-     * `guide.understanding` key, so the core keeps understanding off and writes no /ar/detections and no /guide/ objects.
+     * Default flags: the detector runs (when its model is packaged) and the core lifts detections to objects (level 1);
+     * without the model the session config has no `guide.understanding` key.
      */
-    @Test fun defaultFlagsGiveASessionConfigWithoutUnderstanding() {
+    @Test fun defaultFlagsLiftObjectsOnlyWithADetector() {
         val d = FeatureFlags.fromProps { null }
-        val detectorWillRun = d.detector && true   // even with the model packaged
-        assertFalse(detectorWillRun)
-        val understanding = FeatureFlags.understandingFor(d.understanding, detectorWillRun)
-        assertNull(understanding)
-        assertEquals(emptyMap<String, Any>(), FeatureFlags.extraConfig(understanding))
-        assertFalse(FeatureFlags.extraConfig(understanding).containsKey("guide.understanding"))
+        assertTrue(d.detector)
+        assertEquals(mapOf<String, Any>("guide.understanding" to 1), FeatureFlags.extraConfig(FeatureFlags.understandingFor(d.understanding, detectorWillRun = true)))
+        assertEquals(emptyMap<String, Any>(), FeatureFlags.extraConfig(FeatureFlags.understandingFor(d.understanding, detectorWillRun = false)))
     }
 
     @Test fun getpropOutputIsParsedToTheCaptureKitEntriesOnly() {
@@ -122,7 +118,7 @@ class FeatureFlagsTest {
         val m = FeatureFlags.parseGetprop(out)
         assertEquals(mapOf("debug.capturekit.guidance" to "1", "debug.capturekit.detector" to "0",
             "debug.capturekit.understanding" to "", "debug.capturekit.voice_commands" to " 1 "), m)
-        assertEquals(FeatureFlags.Flags.DEFAULTS.copy(guidance = true, voiceCommands = true), FeatureFlags.fromProps { m[it] })
+        assertEquals(FeatureFlags.Flags.DEFAULTS.copy(guidance = true, voiceCommands = true, detector = false), FeatureFlags.fromProps { m[it] })
         assertEquals(emptyMap<String, String>(), FeatureFlags.parseGetprop(""))
         assertEquals(FeatureFlags.Flags.DEFAULTS, FeatureFlags.fromProps { FeatureFlags.parseGetprop("junk\n[x]")[it] })
     }
