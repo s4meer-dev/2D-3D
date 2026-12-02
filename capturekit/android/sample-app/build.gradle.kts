@@ -20,8 +20,12 @@ android {
         unitTests {
             isIncludeAndroidResources = true
             all {
+                // Native graphics (needed only for screenshots) aborts the test JVM on the Linux CI runner
+                // ("JniConstants: Class not found: java/nio/FloatBuffer"); CI checks the screens in legacy mode.
+                val ci = System.getenv("CI") != null
+                it.systemProperty("robolectric.graphicsMode", if (ci) "LEGACY" else "NATIVE")
                 it.systemProperty("robolectric.pixelCopyRenderMode", "hardware")
-                it.systemProperty("ck.shots", layout.buildDirectory.dir("screenshots").get().asFile.path)
+                if (!ci) it.systemProperty("ck.shots", layout.buildDirectory.dir("screenshots").get().asFile.path)
                 it.systemProperty("ck.results", System.getenv("CK_RESULTS") ?: "")
                 it.environment("CK_BUNDLE", System.getenv("CK_BUNDLE") ?: "")
                 it.testLogging.showStandardStreams = true

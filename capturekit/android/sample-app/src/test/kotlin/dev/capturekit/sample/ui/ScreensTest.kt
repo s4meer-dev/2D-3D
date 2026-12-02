@@ -42,11 +42,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
 
-/** Renders the real screens (native graphics) at the size of the test phone and checks what they say and do. */
+/**
+ * Renders the real screens at the size of the test phone and checks what they say and do. Graphics mode comes from the
+ * build (native with screenshots locally, legacy on CI).
+ */
 @RunWith(RobolectricTestRunner::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w360dp-h800dp-xxhdpi", application = android.app.Application::class)
 class ScreensTest {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
