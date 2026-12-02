@@ -120,11 +120,12 @@ class Redactor(
 }
 
 /**
- * android.media.FaceDetector on a downscaled grayscale RGB_565 copy (needs even width; fixed size per instance).
+ * android.media.FaceDetector on a grayscale RGB_565 copy of at most [longSide] px (needs even width; fixed size per
+ * instance). 640 = a whole 640x480 keyframe: at 320 a clear frontal face 1.5 m away was missed (ADR 0021 amendment).
  * Phones hold the sensor sideways, so faces are scanned upright and rotated 90 degrees both ways. Scratch buffers
  * are reused. Recall and latency are unmeasured (ADR 0021): the manifest says best effort. Failures surface as null from detect.
  */
-class PlatformFaceDetector(private val longSide: Int = 320, private val maxFaces: Int = 8) : FaceRegionDetector {
+class PlatformFaceDetector(private val longSide: Int = 640, private val maxFaces: Int = 8) : FaceRegionDetector {
     override val name = "android.media.FaceDetector"
 
     /** One bitmap, pixel buffer and detector for one orientation, allocated once (again only if the size changes). */
