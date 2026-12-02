@@ -35,7 +35,12 @@ class SessionManager(
     private val faceDetector: FaceRegionDetector? = null,  // test seam only; redaction is on iff redaction_mode=faces
     private val detectorEnabled: Boolean = false,          // 2D object detector (ADR 0017); the sample app turns it on by default (ADR 0030)
     private val uprightRotation: () -> Int = { defaultUprightRotation(context) },  // clockwise degrees that turn a stored keyframe upright
+    private val recordVideo: Boolean = true,               // video/video.mp4 for the backend (ADR 0040)
 ) : DetectionSink {
+    @Volatile private var video: VideoRecorder? = null
+    /** Frames in the finished video (0 = none); set by [finish]. */
+    @Volatile var videoFrames = 0
+        private set
     private var redactor: Redactor? = null
     /** Called on the ck-jpeg thread once per streak of consecutive detector failures. Not wired to the HUD yet. */
     @Volatile var onRedactionFailing: (() -> Unit)? = null
@@ -111,6 +116,9 @@ class SessionManager(
             put("platform", "android"); put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
             put("os", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
             put("clock_base", "elapsedRealtimeNanos"); put("clock_offset_ns", clockOffsetNs)
+            // camera.json "orientation": how the phone was held, so viewers can turn sensor-native keyframes upright
+            put("display_rotation_deg", displayRotationDeg(context))
+            appVersion(context)?.let { put("app_version", it) }
             putAll(extraConfig)
         }
         LiveSessions.add(dir.absolutePath)   // before the "recording" row exists: recovery must skip this bundle
@@ -129,6 +137,7 @@ class SessionManager(
         redactor?.let { if (!it.writeJson(dir)) Log.e(TAG, "initial privacy/redaction.json not written") }
         detectorSchedule.reset()
         detector = DetectorWorker.create(context, detectorEnabled, this, stats)   // null: flag off or model absent
+        video = if (recordVideo) VideoRecorder(dir) else null
         polling = true
         pollThread = HandlerThread("ck-events").also { it.start() }
         pollHandler = Handler(pollThread!!.looper).also { it.post(pollTick) }
@@ -186,9 +195,14 @@ class SessionManager(
      * buffer is what ingestFrame reads; U/V go into the same slot for a possible keyframe request.
      */
     fun onFrame(frame: Frame, t: Long) {
-        if (handle == 0L || !rate.take()) return
+        if (handle == 0L) return
+        val v = video?.takeIf { it.wants(t) }
+        val candidate = rate.take()
+        if (!candidate && v == null) return
+        val img = try { frame.acquireCameraImage() } catch (e: Exception) { if (candidate) { stats.acquireFailed(e); adjustRate(t, false) }; return }
+        if (v != null) try { v.offer(img, t) } catch (e: Exception) { Log.w(TAG, "video frame not copied", e) }
+        if (!candidate) { img.close(); return }
         stats.frameCalls.incrementAndGet()
-        val img = try { frame.acquireCameraImage() } catch (e: Exception) { stats.acquireFailed(e); adjustRate(t, false); return }
         var full = false
         img.use {
             val w = it.width; val h = it.height
@@ -276,8 +290,8 @@ class SessionManager(
         try { listener?.onDetections(frameId, tNs, boxes) } catch (t: Throwable) { Log.w(TAG, "detections listener threw", t) }
     }
 
-    fun pause(): Int = nat(Status.STATE) { N.pause(it, mono()) }
-    fun resume(): Int = nat(Status.STATE) { N.resume(it, mono()) }
+    fun pause(): Int { video?.paused = true; return nat(Status.STATE) { N.pause(it, mono()) } }
+    fun resume(): Int { video?.paused = false; return nat(Status.STATE) { N.resume(it, mono()) } }
     fun state(): Int = nat(0) { N.state(it) }
     fun policy(): Policy? = nat<DoubleArray?>(null) { N.policy(it) }?.let { Policy.from(it) }
 
@@ -287,6 +301,8 @@ class SessionManager(
         drainDetector()   // before stop: the core rejects detections once it is no longer capturing
         nat(Status.STATE) { N.stop(it, mono()) }
         Thread.sleep(300); drainEvents()   // final keyframe request
+        videoFrames = video?.finish() ?: 0   // before finalize: the video and its frame list get listed and hashed
+        video = null
         encoder.shutdown()
         var idle = encoder.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)
         if (!idle) {
@@ -328,6 +344,7 @@ class SessionManager(
         if (finishing.get()) return   // finish() owns the handle and destroys it itself
         polling = false
         closeDetector()
+        video?.abandon(); video = null
         destroyHandle()
         LiveSessions.remove(dir.absolutePath)
     }
@@ -338,21 +355,30 @@ class SessionManager(
         private const val DETECTOR_DRAIN_MS = 500L
         private const val JPEG_QUALITY = 92
         /** Clockwise degrees that turn a stored (sensor-oriented) keyframe upright; 90 (portrait phone) if unknown. */
-        @Suppress("DEPRECATION")
-        fun defaultUprightRotation(context: Context): Int = try {
+        fun defaultUprightRotation(context: Context): Int = BoxMapping.uprightRotation(sensorOrientationDeg(context), displayRotationDeg(context))
+
+        /** Mounting angle of the back camera sensor (camera2 SENSOR_ORIENTATION); 90, the usual value, if unknown. */
+        fun sensorOrientationDeg(context: Context): Int = try {
             val cm = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
             val back = cm.cameraIdList.firstOrNull {
                 cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) ==
                     android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
             }
-            val sensor = back?.let { cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION) } ?: 90
+            back?.let { cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION) } ?: 90
+        } catch (_: Throwable) { 90 }
+
+        /** Current rotation of the default display in degrees (0 = natural portrait on a phone). */
+        fun displayRotationDeg(context: Context): Int = try {
             val dm = context.getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
-            val display = when (dm.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation) {
+            when (dm.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation) {
                 android.view.Surface.ROTATION_90 -> 90; android.view.Surface.ROTATION_180 -> 180
                 android.view.Surface.ROTATION_270 -> 270; else -> 0
             }
-            BoxMapping.uprightRotation(sensor, display)
-        } catch (_: Throwable) { 90 }
+        } catch (_: Throwable) { 0 }
+
+        private fun appVersion(context: Context): String? = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        } catch (_: Throwable) { null }
 
 
         fun toJson(m: Map<String, Any>) = m.entries.joinToString(",", "{", "}") { (k, v) ->
