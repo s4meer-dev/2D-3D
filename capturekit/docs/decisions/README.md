@@ -39,3 +39,6 @@ Architecture Decision Records (ADRs), one file per decision: NNNN-title.md.
 - [0035](0035-pre-scan-sensor-check.md) Pre-scan sensor check: hold-still IMU check + fresh AR start, summary in capture_settings.sensor_check, flag OFF until H39
 - [0036](0036-scan-bridge.md) Scan bridge: one-zip upload (archive=1), shared X-CK-Key, host-side job runner calling roomscan-recon as an external process (issue #10 stage 2)
 - [0037](0037-ui-design-system-v3.md) UI design system v3: Tokens.kt (contrast/hue tested), light/dark content + always-dark camera, glass only over the camera, parts-not-% progress, Home = library
+- [0038](0038-instance-masks.md) Live instance masks with RF-DETR-Seg; masks, detector and recalibration card on by default
+- [0039](0039-app-server-link.md) App talks to the roomscan-recon server directly; Compose UI; portrait capture
+- [0040](0040-scan-video.md) Scan video (H.264 + frame times); the backend picks frames from it

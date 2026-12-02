@@ -10,6 +10,8 @@ Program = 2 parts (docs/program-spec/README.md). This whole repo = Part 1 only (
 - Verified 2026-11-20 on `cded9a6` (integrated main): core ctest 233/233 (1 skipped by design), Android `:capturekit` unit tests 267/267, standard debug APK built and installed on a CPH2527 (Android 15) and opens. With the #10 stage-1 PR: core ctest 238/238, WSL pytest 178 passed / 8 skipped, ruff clean, Android `:capturekit` 268/268, both sample-app flavours compile (APK with these changes not yet built or installed).
 - Device: docs/DEVICE_TEST_LOG.md. First real walk FAILED guidance (completeness 3–7 %, 8 walls for 4, 16 prompts/min); data itself PASS. Guidance prompts are OFF by default since #6; the evidence scans are not on every machine (`capturekit/build/device/bundles/`, gitignored).
 
+- 2026-12-02: Compose UI, portrait capture, RF-DETR-Seg instance masks (ADR 0038; 0.73 s/frame on the CPH2527 GPU, masks follow walking with ARCore point depth), direct link to the roomscan-recon server (ADR 0039), scan video for the backend (ADR 0040). Device-verified on CPH2527: pairing USB + Wi-Fi, masks, 50 s recording -> upload -> 58 frames -> 108k-point model. Open: room measurements when the floor is hidden; faces in the video are not blurred; face detector misses tilted faces (ADR 0021).
+
 ## Decisions
 - capturekit/docs/decisions/README.md indexes ADRs 0001-0034. Recent: 0030 object classes, 0031 recovery, 0032 feature flags (default build = device-verified features only), 0033 keyframe dedup, 0034 lean bundle (+ keep/drop inventory of every channel and who reads it).
 - Frozen: world Y-up, OpenCV camera frame, pose = T_world_from_camera, ARKit/ARCore only, no LLM in the real-time loop, bundle = MCAP + JPEG keyframes + JSON (now optionally one zip).
