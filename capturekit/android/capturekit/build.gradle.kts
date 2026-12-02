@@ -47,6 +47,8 @@ dependencies {
     ksp(libs.room.compiler)
     implementation(libs.work.runtime.ktx)
     implementation(libs.litert)
+    implementation(libs.litert.gpu)
 
     testImplementation(libs.junit)
+    testImplementation(libs.json)   // android.jar stubs org.json
 }
