@@ -1,21 +1,48 @@
 plugins {
     alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
 }
 
 android {
     namespace = "dev.capturekit.sample"
     compileSdk = 37
+    ndkVersion = "30.0.16248370"   // needed to strip the native libraries
 
     defaultConfig {
         applicationId = "dev.capturekit.sample"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.0.1"
+        versionCode = 2
+        versionName = "1.0.0"
+    }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all {
+                it.systemProperty("robolectric.pixelCopyRenderMode", "hardware")
+                it.systemProperty("ck.shots", layout.buildDirectory.dir("screenshots").get().asFile.path)
+                it.systemProperty("ck.results", System.getenv("CK_RESULTS") ?: "")
+                it.environment("CK_BUNDLE", System.getenv("CK_BUNDLE") ?: "")
+                it.testLogging.showStandardStreams = true
+            }
+        }
     }
 
     buildFeatures {
         buildConfig = true
+        compose = true
+    }
+
+    buildTypes {
+        release {
+            ndk { abiFilters += "arm64-v8a" }   // ARCore phones are 64-bit; debug builds also carry x86_64 for the emulator
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Signed with the debug key until the owner has a release key: installs over a debug build and keeps its scans.
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
 
     flavorDimensions += "mode"
@@ -26,12 +53,7 @@ android {
         create("field") {
             dimension = "mode"
             applicationIdSuffix = ".field"
-            // Upload code that uses these BuildConfig fields must live in src/field (field flavour only).
             fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
-            val tusUrl = esc((project.findProperty("TUS_URL") as String?) ?: "")
-            val verifierUrl = esc((project.findProperty("VERIFIER_URL") as String?) ?: "")
-            buildConfigField("String", "TUS_URL", "\"$tusUrl\"")
-            buildConfigField("String", "VERIFIER_URL", "\"$verifierUrl\"")
             // Empty DSN = Sentry off. Telemetry.kt additionally requires telemetry consent.
             val sentryDsn = esc((project.findProperty("SENTRY_DSN") as String?) ?: "")
             buildConfigField("String", "SENTRY_DSN", "\"$sentryDsn\"")
@@ -46,7 +68,20 @@ android {
 
 dependencies {
     implementation(project(":capturekit"))
-    // Crash reports exist only in the field flavour: the standard build has no Sentry classes and no INTERNET.
+    debugImplementation(libs.litert)
+    implementation(platform(libs.compose.bom))
+    implementation(libs.compose.ui)
+    implementation(libs.compose.foundation)
+    implementation(libs.compose.material3)
+    implementation(libs.compose.animation)
+    implementation(libs.activity.compose)
+    implementation(libs.lifecycle.compose)
+    implementation(libs.splash)
+    // Crash reports exist only in the field flavour: the standard build has no Sentry classes.
     "fieldImplementation"(libs.sentry.android)
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(platform(libs.compose.bom))
+    testImplementation(libs.compose.test)
+    debugImplementation(libs.compose.test.manifest)
 }

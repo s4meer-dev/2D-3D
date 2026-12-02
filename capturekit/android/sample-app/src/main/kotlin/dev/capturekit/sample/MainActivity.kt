@@ -1,475 +1,235 @@
 package dev.capturekit.sample
 
-import android.app.Activity
-import android.app.ActivityManager
-import android.app.ApplicationExitInfo
-import android.content.Context
+import android.Manifest
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.text.TextUtils
 import android.util.Log
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.FrameLayout
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.ar.core.ArCoreApk
-import dev.capturekit.capture.ResearchReport
+import dev.capturekit.backend.ServerLink
 import dev.capturekit.capture.SessionManager
 import dev.capturekit.consent.ConsentStore
-import dev.capturekit.nativebridge.Status
-import dev.capturekit.sample.upload.UploadGate
-import dev.capturekit.upload.UploadPlan
-import dev.capturekit.upload.UploadPolicy
-import dev.capturekit.upload.UploadSettings
-import dev.capturekit.upload.UploadState
-import dev.capturekit.upload.UploadStatus
+import dev.capturekit.sample.ui.AppModel
+import dev.capturekit.sample.ui.AppTheme
+import dev.capturekit.sample.ui.Ck
+import dev.capturekit.sample.ui.ConnectScreen
+import dev.capturekit.sample.ui.ConsentScreen
+import dev.capturekit.sample.ui.HomeScreen
+import dev.capturekit.sample.ui.Notice
+import dev.capturekit.sample.ui.ScanScreen
+import dev.capturekit.sample.ui.SettingsScreen
+import dev.capturekit.sample.ui.WelcomeScreen
 import dev.capturekit.upload.UploadWorker
-import dev.capturekit.verdict.ScanInfo
 import java.io.File
-import java.util.Calendar
-import java.util.Date
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * Entry point. First run: one onboarding page, the camera permission, then the consent screen. Afterwards Home is the
- * library ("My scans"): every bundle on this phone, newest first, with its check result and (field flavour) the
- * upload stage with Upload / Retry; inline alerts for camera, AR and a recovered scan; the gear opens Settings and the
- * sticky "Scan a room" starts a scan. Disk and WorkManager reads run on a worker thread; rows are updated in place
- * (keyed by folder), refreshed every 2 s while an upload is active. The standard flavour has no upload UI.
+ * The app outside the camera: welcome, consent, the library, one scan, settings and the computer link. One activity with a
+ * small back stack of screens; [CaptureActivity] opens the finished scan through [EXTRA_OPEN_SCAN].
  */
-class MainActivity : Activity() {
-    private var home = false
-    private val ui = Handler(Looper.getMainLooper())
+class MainActivity : ComponentActivity() {
+    private sealed interface Screen {
+        data object Welcome : Screen
+        data object Home : Screen
+        data object Settings : Screen
+        data object Connect : Screen
+        data class Consent(val thenScan: Boolean) : Screen
+        data class Scan(val dir: String) : Screen
+    }
+
+    private val stack = mutableStateListOf<Screen>()
     private val prefs by lazy { getSharedPreferences("ck_prefs", MODE_PRIVATE) }
     private val consent by lazy { ConsentStore.get(this) }
-    private val debuggable get() = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+    private val model by lazy { AppModel.get(this) }
+    private var recovered by mutableStateOf(false)
+    private var cameraOk by mutableStateOf(false)
+    private var cameraBlocked by mutableStateOf(false)
+    private var arProblem by mutableStateOf<String?>(null)
+    private var consentGiven by mutableStateOf(false)
+    private var uploadAllowed by mutableStateOf(false)
+    private var lanOk by mutableStateOf(true)
 
-    private var permAlert: InlineAlert? = null
-    private var arAlert: InlineAlert? = null
-    private var recoveryAlert: InlineAlert? = null
-    private var uploadOffAlert: InlineAlert? = null
-    private var skeleton: View? = null
-    private var empty: View? = null
-    private var countHeader: TextView? = null
-    private var list: LinearLayout? = null
-    private val rowViews = LinkedHashMap<String, ScanRowView>()
-    @Volatile private var recoveryNote: String? = null
-
-    private var wifiOnly = true
-    private var generation = 0
-    private val thumbs = ConcurrentHashMap<String, Bitmap>()
-    @Volatile private var visible = false
+    private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        cameraOk = ok
+        cameraBlocked = !ok && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
+        if (stack.lastOrNull() == Screen.Welcome) leaveWelcome()
+    }
+    private val askLan = registerForActivityResult(ActivityResultContracts.RequestPermission()) { lanOk = it }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
-        Features.prefetch(this)   // ADR 0032: debug-build switches read off the main thread before the capture screen
-        val forceOnboarding = debuggable && intent.getBooleanExtra(EXTRA_SHOW_ONBOARDING, false)
-        if (prefs.getBoolean(KEY_ONBOARDED, false) && !forceOnboarding) showHome() else showOnboarding()
-        if (savedInstanceState == null) checkLastExit()
-    }
-
-    private fun checkLastExit() {
-        Thread {
-            val reason = lastExitReason()
-            val recovered = try { SessionManager.recoverInterrupted(this) } catch (t: Throwable) { Log.w(TAG, "recovery failed", t); emptyList() }
-            if (reason != null) Log.i(TAG, "last process exit: $reason; recovered ${recovered.size} scan(s)")
-            if (recovered.isEmpty()) return@Thread
-            runOnUiThread {
-                recoveryNote = "Your last scan ended unexpectedly. It was recovered and saved."
-                paintRecovery()
-                if (home) startLoop()
-            }
-        }.start()
-    }
-
-    private fun lastExitReason(): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        return try {
-            val am = getSystemService(ActivityManager::class.java) ?: return null
-            val info = am.getHistoricalProcessExitReasons(packageName, 0, 1).firstOrNull() ?: return null
-            if (info.timestamp <= prefs.getLong(KEY_EXIT_TS, 0L)) return null
-            val text = "${exitName(info.reason)} status=${info.status} (${info.description ?: "-"})"
-            prefs.edit().putLong(KEY_EXIT_TS, info.timestamp).putString(KEY_EXIT_REASON, text).apply()
-            text
-        } catch (t: Throwable) { Log.w(TAG, "exit reasons unavailable", t); null }
-    }
-
-    private fun exitName(r: Int) = when (r) {
-        ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
-        ApplicationExitInfo.REASON_CRASH -> "CRASH"
-        ApplicationExitInfo.REASON_ANR -> "ANR"
-        ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
-        ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
-        ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
-        ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
-        ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
-        else -> "REASON_$r"
-    }
-
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun lp(bottom: Int = Tokens.S12) = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        .apply { bottomMargin = dp(bottom) }
-
-    /** Scrolling [content] above an opaque bottom bar holding [primary]. */
-    private fun setScreen(content: View, primary: Button) {
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-            isVerticalScrollBarEnabled = false
-            addView(content)
-            UiKit.applyInsets(this, Tokens.SCREEN_MARGIN, bottom = false)
+        enableEdgeToEdge()
+        Features.prefetch(this)
+        stack.add(if (prefs.getBoolean(KEY_ONBOARDED, false)) Screen.Home else Screen.Welcome)
+        openScanFrom(intent)
+        refreshState()
+        setContent { AppTheme { Root() } }
+        lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { model.run() } }
+        if (savedInstanceState == null) lifecycleScope.launch(Dispatchers.IO) {
+            val n = try { SessionManager.recoverInterrupted(this@MainActivity).size } catch (t: Throwable) { Log.w(TAG, "recovery failed", t); 0 }
+            if (n > 0) withContext(Dispatchers.Main) { recovered = true; model.refreshSoon() }
         }
-        setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(UiKit.c(this@MainActivity).bg)
-            addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            addView(UiKit.bottomActionBar(this@MainActivity, primary), lp(0))
-        })
     }
 
-    // ---- First run: one page ----
-    private fun showOnboarding() {
-        home = false
-        clearHomeRefs()
-        val p = UiKit.c(this)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
-        root.addView(UiKit.largeTitle(this, "Scan a room in 3D"), lp(Tokens.S32))
-        for ((icon, title, body) in listOf(
-            Triple(R.drawable.ic_cube, "Walk around the room", "Move slowly and keep the phone steady. CaptureKit tracks what you have covered."),
-            Triple(R.drawable.ic_voice, "Follow the cues", "Spoken and on-screen prompts tell you what to scan next and what to revisit."),
-            Triple(R.drawable.ic_lock, "Stays on this phone", "Your scan is stored here unless you choose to upload it."),
-        )) root.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(UiKit.iconImage(context, icon, p.label), LinearLayout.LayoutParams(dp(28), dp(28)).apply { rightMargin = dp(Tokens.S16); topMargin = dp(2) })
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(UiKit.headline(context, title))
-                addView(UiKit.callout(context, body), lp(0).apply { topMargin = dp(2) })
-            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        }, lp(Tokens.S24))
-        val next = UiKit.primaryButton(this, if (CameraPermission.granted(this)) "Continue" else "Allow camera and continue").apply {
-            setOnClickListener {
-                if (CameraPermission.granted(this@MainActivity)) finishOnboarding()
-                else CameraPermission.request(this@MainActivity)
-            }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); openScanFrom(intent) }
+
+    override fun onResume() { super.onResume(); refreshState(); model.refreshSoon(); checkAr(6) }
+
+    private fun openScanFrom(i: Intent) {
+        val dir = i.getStringExtra(EXTRA_OPEN_SCAN) ?: return
+        i.removeExtra(EXTRA_OPEN_SCAN)
+        if (i.getBooleanExtra(EXTRA_JUST_SCANNED, false)) lifecycleScope.launch(Dispatchers.IO) { model.autoSend(File(dir)); model.refreshSoon() }
+        stack.clear(); stack.add(Screen.Home); stack.add(Screen.Scan(dir))
+    }
+
+    private fun refreshState() {
+        cameraOk = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        consentGiven = consent.hasConsent(); uploadAllowed = consent.uploadAllowed()
+        lanOk = Build.VERSION.SDK_INT < 37 || checkSelfPermission(PERMISSION_LAN) == PackageManager.PERMISSION_GRANTED
+        Telemetry.sync(this)
+    }
+
+    /** ARCore answers asynchronously the first time: ask again while it is still thinking. */
+    private fun checkAr(tries: Int) {
+        val av = try { ArCoreApk.getInstance().checkAvailability(this) } catch (t: Throwable) { Log.w(TAG, "AR check failed", t); return }
+        if (av.isTransient) { if (tries > 0) window.decorView.postDelayed({ if (!isDestroyed) checkAr(tries - 1) }, 400); return }
+        arProblem = when {
+            av == ArCoreApk.Availability.SUPPORTED_NOT_INSTALLED -> "Install Google Play Services for AR to scan."
+            av == ArCoreApk.Availability.SUPPORTED_APK_TOO_OLD -> "Update Google Play Services for AR to scan."
+            av == ArCoreApk.Availability.UNSUPPORTED_DEVICE_NOT_CAPABLE -> "This phone does not support AR tracking."
+            else -> null
         }
-        setScreen(root, next)
     }
 
-    private fun finishOnboarding() {
+    private fun push(s: Screen) { if (stack.lastOrNull() != s) stack.add(s) }
+    private fun pop() { if (stack.size > 1) stack.removeAt(stack.lastIndex) else finish() }
+    private fun say(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+
+    private fun leaveWelcome() {
         prefs.edit().putBoolean(KEY_ONBOARDED, true).apply()
-        showHome()
-        if (!consent.hasConsent()) startActivity(Intent(this, ConsentActivity::class.java))
-    }
-
-    private fun clearHomeRefs() {
-        permAlert = null; arAlert = null; recoveryAlert = null; uploadOffAlert = null
-        skeleton = null; empty = null; countHeader = null; list = null
-        rowViews.clear()
-    }
-
-    // ---- Home: the library ----
-    private fun showHome() {
-        home = true
-        clearHomeRefs()
-        wifiOnly = UploadSettings.unmeteredOnly(this)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        root.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(UiKit.largeTitle(this@MainActivity, "My scans"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(UiKit.iconButton(this@MainActivity, R.drawable.ic_settings, "Settings").apply {
-                setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
-            }, LinearLayout.LayoutParams(dp(Tokens.TOUCH_MIN), dp(Tokens.TOUCH_MIN)))
-        }, lp(Tokens.S24))
-
-        recoveryAlert = InlineAlert(this).also { root.addView(it, lp()) }
-        paintRecovery()
-        permAlert = InlineAlert(this).also { root.addView(it, lp()) }
-        arAlert = InlineAlert(this).also { root.addView(it, lp()) }
-        uploadOffAlert = InlineAlert(this).also { root.addView(it, lp()) }
-
-        countHeader = UiKit.sectionHeader(this, "").apply { visibility = View.GONE }.also { root.addView(it) }
-        skeleton = UiKit.group(this).apply { repeat(3) { addView(UiKit.skeletonRow(context)) } }.also { root.addView(it, lp(Tokens.S24)) }
-        empty = UiKit.emptyState(this, R.drawable.ic_cube, "No scans yet", "Scan a room and it shows up here with its check result.")
-            .apply { visibility = View.GONE }.also { root.addView(it, lp(Tokens.S24)) }
-        list = UiKit.group(this).apply { visibility = View.GONE }.also { root.addView(it, lp(Tokens.S24)) }
-
-        val scan = UiKit.primaryButton(this, "Scan a room").apply { setOnClickListener { startScan() } }
-        setScreen(root, scan)
-        refresh()
-        if (visible) startLoop()
+        stack.clear(); stack.add(Screen.Home)
+        if (!consent.hasConsent()) push(Screen.Consent(false))
     }
 
     private fun startScan() {
         when {
-            !CameraPermission.granted(this) -> CameraPermission.request(this)
-            !consent.hasConsent() -> startActivity(Intent(this, ConsentActivity::class.java).putExtra(ConsentActivity.EXTRA_START_SCAN, true))
+            !cameraOk && cameraBlocked -> CameraPermission.openSettings(this)
+            !cameraOk -> askCamera.launch(Manifest.permission.CAMERA)
+            !consent.hasConsent() -> push(Screen.Consent(true))
             else -> startActivity(Intent(this, CaptureActivity::class.java))
         }
     }
 
-    private fun paintRecovery() {
-        val a = recoveryAlert ?: return
-        val n = recoveryNote
-        a.set(n, UiKit.Kind.OK, "Dismiss", { recoveryNote = null; paintRecovery() }, title = "Scan recovered")
-    }
+    private fun setUpload(on: Boolean) { model.setUploadAllowed(on); uploadAllowed = consent.uploadAllowed() }
 
-    private fun refresh() {
-        if (!home) return
-        val ok = CameraPermission.granted(this)
-        permAlert?.set(if (ok) null else "CaptureKit uses the camera to see the room and track your movement.", UiKit.Kind.ERROR,
-            CameraPermission.retryLabel(), { CameraPermission.retry(this) }, title = "Camera access needed")
-
-        val av = try { ArCoreApk.getInstance().checkAvailability(this) } catch (t: Throwable) { Log.w(TAG, "AR availability check failed", t); null }
-        val arText = when {
-            av == null -> "AR status unknown"
-            av.isTransient -> null
-            av == ArCoreApk.Availability.SUPPORTED_NOT_INSTALLED -> "Install Google Play Services for AR"
-            av == ArCoreApk.Availability.SUPPORTED_APK_TOO_OLD -> "Update Google Play Services for AR"
-            av.isSupported -> null
-            else -> "This phone does not support AR"
+    @Composable
+    private fun Root() {
+        val top = stack.last()
+        BackHandler(stack.size > 1) { pop() }
+        Box(Modifier.fillMaxSize().background(Ck.c.bg)) {
+            AnimatedContent(top, transitionSpec = { (fadeIn(tween(220)) + slideInHorizontally(tween(260)) { it / 14 }) togetherWith fadeOut(tween(120)) }, label = "screen") { s -> Content(s) }
         }
-        arAlert?.set(arText?.let { "$it. CaptureKit needs it to track the phone's position in the room." }, UiKit.Kind.WARN,
-            "Check again", { refresh() }, title = "Google Play Services for AR needed")
-        if (av?.isTransient == true) ui.postDelayed({ refresh() }, 500)
     }
 
-    // ---- Library loading (worker thread) and in-place rendering ----
-    private data class Row(
-        val dir: File, val timeMs: Long, val room: String?, val verdict: String?, val durationMs: Long?, val size: Long,
-        val upload: UploadStatus, val thumb: Bitmap?,
+    @Composable
+    private fun Content(s: Screen) {
+        when (s) {
+            Screen.Welcome -> WelcomeScreen(cameraOk) { if (cameraOk) leaveWelcome() else askCamera.launch(Manifest.permission.CAMERA) }
+            Screen.Home -> HomeScreen(model, { Alerts() }, ::startScan, { push(Screen.Scan(it.dir.path)) }, { push(Screen.Settings) }, { push(Screen.Connect) })
+            Screen.Settings -> SettingsScreen(model, version(), consentGiven, uploadAllowed, ::setUpload, ::pop, { push(Screen.Connect) }, { push(Screen.Consent(false)) },
+                { consent.revoke(); UploadWorker.cancelAll(this); refreshState() }, developerItems())
+            Screen.Connect -> ConnectScreen(model, ::pop, { if (consentGiven && !uploadAllowed) setUpload(true); say("Connected. Finished scans are sent to this computer."); pop() }, lanOk) { askLan.launch(PERMISSION_LAN) }
+            is Screen.Consent -> ConsentScreen(consentText(), uploadAllowed || ServerLink.paired(this) != null, { up, tel ->
+                consent.accept(System.currentTimeMillis(), up, tel); refreshState(); pop(); if (s.thenScan) startScan()
+            }, ::pop)
+            is Screen.Scan -> {
+                val scan = model.scans?.firstOrNull { it.dir.path == s.dir }
+                if (scan != null) ScanScreen(model, scan, ::pop, { push(Screen.Connect) }, ::startScan, { setUpload(true); model.send(scan) }, uploadAllowed, ::say)
+                else Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator(color = Ck.c.accent) }   // the library is still being read
+            }
+        }
+    }
+
+    @Composable
+    private fun Alerts() {
+        if (recovered) Notice("Scan recovered", "Your last scan ended unexpectedly. It was saved.", Ck.c.accent, "OK", { recovered = false })
+        if (!cameraOk) Notice("Camera access needed", "The camera sees the room and tracks your movement.", Ck.c.bad, if (cameraBlocked) "Settings" else "Allow",
+            { if (cameraBlocked) CameraPermission.openSettings(this) else askCamera.launch(Manifest.permission.CAMERA) })
+        arProblem?.let { Notice("AR tracking", it, Ck.c.warn, "Check", { checkAr(6) }) }
+    }
+
+    private fun consentText(): String = resources.openRawResource(R.raw.consent_v1).bufferedReader().use { it.readText() }
+    private fun version() = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (_: PackageManager.NameNotFoundException) { "" }
+
+    private fun developerItems(): List<Pair<String, () -> Unit>> = if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) emptyList() else listOf(
+        "Sensor recorder" to { startActivity(Intent(this, RecorderActivity::class.java)) },
+        "Clock check" to { startActivity(Intent(this, ClockCheckActivity::class.java)) },
     )
 
-    /** Re-reads the library on a worker thread; keeps polling every 2 s while any upload is active and the screen is visible. */
-    private fun startLoop() {
-        val gen = ++generation
-        Thread {
-            while (visible && gen == generation) {
-                val rows = loadRows()
-                runOnUiThread { if (!isDestroyed && gen == generation && home) render(rows) }
-                val active = rows.any { it.upload.state == UploadState.WAITING || it.upload.state == UploadState.UPLOADING || it.upload.state == UploadState.RETRYING }
-                if (!active) break
-                try { Thread.sleep(2000) } catch (e: InterruptedException) { break }
-            }
-        }.start()
-    }
-
-    private fun loadRows(): List<Row> {
-        val uploads = UploadGate.available
-        val rows = ScanLibrary.bundleDirs(this).map { d ->
-            val parsed = ScanLibrary.manifestOf(d)
-            val research = try { ResearchReport.fileFor(d).takeIf { it.exists() }?.readText() } catch (t: Throwable) { Log.w(TAG, "research file unreadable: ${d.name}", t); null }
-            Row(d, ScanInfo.timeMs(d.name, d.lastModified()), ScanInfo.roomLabel(research), parsed.verdict, parsed.durationMs,
-                try { UiKit.dirSizeBytes(d) } catch (t: Throwable) { 0L },
-                if (uploads) UploadWorker.status(applicationContext, d) else UploadStatus(UploadState.NONE), thumbFor(d))
-        }.sortedByDescending { it.timeMs }
-        val alive = rows.mapTo(HashSet()) { it.dir.absolutePath }
-        thumbs.keys.retainAll(alive)   // deleted scans release their thumbnails
-        return rows
-    }
-
-    /** Middle keyframe, decoded small once per scan (worker thread). */
-    private fun thumbFor(d: File): Bitmap? {
-        thumbs[d.absolutePath]?.let { return it }
-        return try {
-            val jpgs = File(d, "keyframes").listFiles { f -> f.name.endsWith(".jpg", true) || f.name.endsWith(".jpeg", true) }?.sortedBy { it.name }
-            val f = jpgs?.getOrNull(jpgs.size / 2) ?: return null
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(f.path, bounds)
-            var sample = 1
-            while (bounds.outWidth / (sample * 2) >= 168 && bounds.outHeight / (sample * 2) >= 168) sample *= 2
-            BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = sample })?.also { thumbs[d.absolutePath] = it }
-        } catch (t: Throwable) { Log.w(TAG, "thumbnail failed: ${d.name}", t); null }
-    }
-
-    private fun render(rows: List<Row>) {
-        val group = list ?: return
-        skeleton?.visibility = View.GONE
-        empty?.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
-        group.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
-        countHeader?.let { it.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE; it.text = (if (rows.size == 1) "1 scan" else "${rows.size} scans").uppercase() }
-        val consentUpload = UploadGate.available && consent.uploadAllowed()
-        uploadOffAlert?.set(if (UploadGate.available && !consentUpload && rows.isNotEmpty()) "Uploading is off. You did not allow uploads in the consent screen." else null, UiKit.Kind.INFO)
-
-        val keep = HashSet<String>()
-        for ((i, r) in rows.withIndex()) {
-            val key = r.dir.absolutePath
-            keep.add(key)
-            val v = rowViews.getOrPut(key) { ScanRowView(this) }
-            if (group.getChildAt(i) !== v) { (v.parent as? ViewGroup)?.removeView(v); group.addView(v, i) }
-            v.bind(r, friendlyDate(r.timeMs), consentUpload)
-        }
-        val it = rowViews.entries.iterator()
-        while (it.hasNext()) { val e = it.next(); if (e.key !in keep) { group.removeView(e.value); it.remove() } }
-    }
-
-    private fun queue(dir: File, verdict: String?) {
-        Thread {
-            try { UploadGate.enqueueIfAllowed(applicationContext, dir, verdict, replace = false) }
-            catch (t: Throwable) { Log.w(TAG, "upload enqueue failed: ${dir.name}", t) }
-            runOnUiThread { if (!isDestroyed) startLoop() }
-        }.start()
-    }
-
-    /** "Today, 12:07", "Yesterday, 21:58", "17 Nov, 21:35", "17 Nov 2025" (phone's own time format). */
-    private fun friendlyDate(ms: Long): String {
-        val now = Calendar.getInstance(); val c = Calendar.getInstance().apply { timeInMillis = ms }
-        val time = android.text.format.DateFormat.getTimeFormat(this).format(Date(ms))
-        val days = (startOfDay(now) - startOfDay(c)) / 86_400_000L
-        return when {
-            days == 0L -> "Today, $time"
-            days == 1L -> "Yesterday, $time"
-            now.get(Calendar.YEAR) == c.get(Calendar.YEAR) -> android.text.format.DateFormat.format("d MMM", c).toString() + ", $time"
-            else -> android.text.format.DateFormat.format("d MMM yyyy", c).toString()
-        }
-    }
-
-    private fun startOfDay(c: Calendar) = (c.clone() as Calendar).apply {
-        set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
-    }.timeInMillis
-
-    /** One library row, created once per scan folder and re-bound in place. */
-    private inner class ScanRowView(ctx: Context) : LinearLayout(ctx) {
-        private val p = UiKit.c(ctx)
-        private val thumb = ImageView(ctx).apply { scaleType = ImageView.ScaleType.CENTER_CROP; importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
-        private val title = UiKit.text(ctx, "", Tokens.BODY, p.label).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-        private val subtitle = UiKit.footnote(ctx, "", p.label2).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; fontFeatureSettings = "tnum" }
-        private val badge = StatusBadge(ctx)
-        private val stage = StageRow(ctx).apply { visibility = GONE }
-        private val action = UiKit.textButton(ctx, "").apply { visibility = GONE }
-        private val note = UiKit.footnote(ctx, "").apply { visibility = GONE }
-        private var shownThumb: Bitmap? = null
-        private var row: Row? = null
-
-        init {
-            orientation = VERTICAL
-            setPadding(dp(Tokens.S16), dp(Tokens.S12), dp(Tokens.S16), dp(Tokens.S12))
-            minimumHeight = dp(Tokens.ROW_MIN)
-            isClickable = true; isFocusable = true
-            foreground = UiKit.rowRipple(ctx)
-            val frame = FrameLayout(ctx).apply {
-                background = UiKit.rounded(p.surface2, dp(Tokens.R_THUMB).toFloat())
-                clipToOutline = true
-                addView(thumb, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            }
-            val info = LinearLayout(ctx).apply {
-                orientation = VERTICAL
-                addView(title)
-                addView(subtitle, lp(Tokens.S4).apply { topMargin = dp(2) })
-                addView(badge)
-            }
-            addView(LinearLayout(ctx).apply {
-                orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                addView(frame, LayoutParams(dp(56), dp(56)).apply { rightMargin = dp(Tokens.S12) })
-                addView(info, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-                addView(UiKit.iconImage(ctx, R.drawable.ic_chevron_right, p.label3), LayoutParams(dp(20), dp(20)))
-            })
-            addView(stage, lp(0).apply { topMargin = dp(Tokens.S12); leftMargin = dp(56 + Tokens.S12) })
-            addView(note, lp(0).apply { topMargin = dp(Tokens.S8); leftMargin = dp(56 + Tokens.S12) })
-            addView(action, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(Tokens.S4); leftMargin = dp(56) })
-            setOnClickListener {
-                val r = row ?: return@setOnClickListener
-                startActivity(Intent(this@MainActivity, ReviewActivity::class.java).putExtra(ReviewActivity.EXTRA_DIR, r.dir.absolutePath).putExtra(ReviewActivity.EXTRA_STATUS, Status.OK))
-            }
-            action.setOnClickListener {
-                val r = row ?: return@setOnClickListener
-                action.isEnabled = false
-                UiKit.paintButton(action, UiKit.ButtonStyle.TEXT)
-                queue(r.dir, r.verdict)
-            }
-        }
-
-        fun bind(r: Row, date: String, consentUpload: Boolean) {
-            row = r
-            if (r.thumb !== shownThumb) { shownThumb = r.thumb; thumb.setImageBitmap(r.thumb) }
-            setText(title, r.room ?: date)
-            val sub = listOfNotNull(if (r.room != null) date else null, r.durationMs?.takeIf { it > 0 }?.let { UiKit.mmss(it) }).joinToString(" · ")
-            setText(subtitle, sub.ifEmpty { UiKit.humanSize(r.size) })
-            val verdictText = ScanInfo.badgeText(r.verdict)
-            badge.set(verdictText, ScanUi.verdictKind(r.verdict), hollow = r.verdict == null)
-            var spoken = "Scan $date${r.room?.let { ", $it" } ?: ""}. Check: $verdictText."
-            if (UploadGate.available) {
-                stage.visibility = VISIBLE
-                stage.set(r.upload, wifiOnly)
-                spoken += " ${ScanUi.stageText(ScanUi.stageOf(r.upload), wifiOnly)}."
-                val canUpload = consentUpload && UploadPolicy.eligible(true, r.verdict)
-                val label = when {
-                    canUpload && r.upload.state == UploadState.NONE -> "Upload"
-                    canUpload && r.upload.state == UploadState.FAILED -> "Retry upload"
-                    else -> null
-                }
-                action.visibility = if (label != null) VISIBLE else GONE
-                if (label != null) {
-                    setText(action, label)
-                    action.contentDescription = "$label for the scan from $date"
-                    if (!action.isEnabled) { action.isEnabled = true; UiKit.paintButton(action, UiKit.ButtonStyle.TEXT) }
-                }
-                val noteText = if (label == null && r.verdict != "PASS" && r.verdict != "WARN" && r.upload.state == UploadState.NONE)
-                    (if (r.verdict == "FAIL") "A failed scan is never uploaded." else "Not finalized: this scan cannot be uploaded.") else null
-                note.visibility = if (noteText != null) VISIBLE else GONE
-                if (noteText != null) setText(note, noteText)
-            }
-            contentDescription = "$spoken Double tap for details."
-        }
-
-        private fun setText(v: TextView, s: String) { if (v.text.toString() != s) v.text = s }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        visible = true
-        if (home) {
-            wifiOnly = UploadSettings.unmeteredOnly(this)   // may have changed in Settings
-            refresh()
-            startLoop()
-        }
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        CameraPermission.onResult(this, grantResults)
-        if (!home) finishOnboarding() else refresh()
-    }
-
-    override fun onPause() {
-        visible = false
-        ui.removeCallbacksAndMessages(null)
-        super.onPause()
-    }
-
-    override fun onDestroy() {
-        generation++
-        thumbs.clear()
-        super.onDestroy()
-    }
-
-    private companion object {
-        const val KEY_ONBOARDED = "onboarded"
-        const val KEY_EXIT_TS = "last_exit_ts"
-        const val KEY_EXIT_REASON = "last_exit_reason"
-        /** Debug builds only: `adb shell am start -n dev.capturekit.sample/.MainActivity --ez ck_show_onboarding true`. */
-        const val EXTRA_SHOW_ONBOARDING = "ck_show_onboarding"
-        const val TAG = "CKMain"
+    companion object {
+        const val EXTRA_OPEN_SCAN = "open_scan"
+        const val EXTRA_JUST_SCANNED = "just_scanned"
+        private const val KEY_ONBOARDED = "onboarded"
+        private const val PERMISSION_LAN = "android.permission.ACCESS_LOCAL_NETWORK"
+        private const val TAG = "CKMain"
     }
 }
 
 /** The scan bundles on this phone (blocking disk reads: worker thread). */
 object ScanLibrary {
-    fun bundleDirs(ctx: Context): List<File> =
-        ctx.getExternalFilesDir("bundles")?.listFiles { f -> f.isDirectory }?.toList().orEmpty()
+    fun bundleDirs(ctx: android.content.Context): List<File> = ctx.getExternalFilesDir("bundles")?.listFiles { f -> f.isDirectory }?.toList().orEmpty()
+}
 
-    fun manifestOf(dir: File): ReviewActivity.Parsed =
-        ReviewActivity.parseManifest(try { File(dir, UploadPlan.MANIFEST).readText() } catch (t: Throwable) { "" })
+/** What the app shows from a bundle's manifest.json. */
+object ReviewData {
+    data class Parsed(val verdict: String?, val keyframes: Int?, val durationMs: Long?)
+
+    fun parse(text: String): Parsed = try {
+        val root = org.json.JSONObject(text)
+        val verdict = root.optJSONObject("validation")?.optString("verdict", "")?.takeIf { it == "PASS" || it == "WARN" || it == "FAIL" }
+        val kf = root.optJSONObject("counts")?.optInt("keyframes", -1)?.takeIf { it >= 0 }
+        val clock = root.optJSONObject("clock")
+        val dur = if (clock != null && clock.has("t_start_ns") && clock.has("t_end_ns")) ((clock.optLong("t_end_ns") - clock.optLong("t_start_ns")) / 1_000_000L).takeIf { it > 0 } else null
+        Parsed(verdict, kf, dur)
+    } catch (_: org.json.JSONException) { Parsed(null, null, null) }   // missing or damaged manifest
+}
+
+/** The user's own switches for the scan screen. */
+class UserPrefs(ctx: android.content.Context) {
+    private val p = ctx.applicationContext.getSharedPreferences("ck_prefs", android.content.Context.MODE_PRIVATE)
+    var masks: Boolean get() = p.getBoolean("masks", true); set(v) = p.edit().putBoolean("masks", v).apply()
+    var guidance: Boolean get() = p.getBoolean("guidance", false); set(v) = p.edit().putBoolean("guidance", v).apply()
+    var voiceCommands: Boolean get() = p.getBoolean("voice_commands", false); set(v) = p.edit().putBoolean("voice_commands", v).apply()
 }

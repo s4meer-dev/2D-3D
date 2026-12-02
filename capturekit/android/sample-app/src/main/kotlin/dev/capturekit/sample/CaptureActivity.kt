@@ -1,8 +1,8 @@
 package dev.capturekit.sample
 
-import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
+import androidx.activity.ComponentActivity
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -27,6 +27,7 @@ import dev.capturekit.platform.PlatformSignals
 import dev.capturekit.platform.ThermalAdapter
 import dev.capturekit.capture.FeatureFlags
 import dev.capturekit.sample.research.ResearchLog
+import dev.capturekit.sample.ui.CaptureHud
 import dev.capturekit.segment.SegmentationFeed
 import dev.capturekit.segment.SegmentationScheduler
 import java.io.File
@@ -41,17 +42,19 @@ import java.util.Locale
  * ([DetectionOverlayView], "Boxes" chip) and the core lifts them to the labelled objects of the review screen; with
  * `segmentation` on (and the model packaged) translucent object / surface masks replace the boxes ([MaskOverlayView],
  * "Masks" chip; issue #8, never saved). Core instructions (only safety/tracking ones unless `guidance` is on) are shown (speak_text as coaching,
- * long_text as subtitle), spoken verbatim by [SpeechRenderer] and mapped to haptics. Finish hands over to [ReviewActivity].
+ * long_text as subtitle), spoken verbatim by [SpeechRenderer] and mapped to haptics. Finish opens the scan in [MainActivity].
  * Bundles land in getExternalFilesDir("bundles"); interrupted sessions are recovered on the next launch.
  * Pull with: adb pull /sdcard/Android/data/dev.capturekit.sample/files/bundles
  */
-class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
+class CaptureActivity : ComponentActivity(), SessionManager.Listener, AlwaysDark {
     private lateinit var ar: ArHost
-    private lateinit var hud: Hud
+    private lateinit var hud: CaptureHud
     private lateinit var boxView: DetectionOverlayView
     private lateinit var maskView: MaskOverlayView
     /** Issue #8 segmentation for this scan; null when the flag is off, the model is missing, or not scanning. */
     private var segmentation: SegmentationScheduler? = null
+    private val userPrefs by lazy { UserPrefs(this) }
+    @Volatile private var uprightDeg = 90   // clockwise rotation that makes the camera image upright on this screen
     @Volatile private var segFeed: SegmentationFeed? = null   // read on the GL and core event threads
     private lateinit var speech: SpeechRenderer
     /** Null when voice commands are switched off (ADR 0032): no recognizer, no mic permission request. */
@@ -119,7 +122,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         refreshMic()
     }
 
-    private fun scanPrompt() = if (research.unguided) "Scan the room" else "Move slowly and keep the camera steady"
+    private fun scanPrompt() = if (research.unguided) "Scan the room" else "Walk slowly along the walls"
 
     /** Drops the last instruction so the coaching line goes back to [scanPrompt] (prompt expired, or the scan resumed). */
     private fun clearInstruction() = synchronized(recalLock) { instruction = ""; instructionLong = ""; instructionType = "" }
@@ -127,6 +130,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        research = ResearchLog(this)   // first: the mask switch below asks it for the trial arm
         speech = SpeechRenderer(this)
         boxView = DetectionOverlayView(this)   // before ArHost: its frame callback maps the boxes
         maskView = MaskOverlayView(this)       // same: its frame callback warps the masks
@@ -136,22 +140,19 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
             trackState = frame.camera.trackingState.name
             trackFailure = frame.camera.trackingFailureReason.name
             boxView.onArFrame(frame)   // cheap no-op unless a new keyframe's boxes arrived
-            // Segmentation (issue #8): one rate check per frame; a due frame is copied and handed to the worker.
+            // Segmentation, also before the scan starts: one rate check per frame; a due frame is copied and handed to the worker.
             val p = lastPolicy
-            if (recording && !corePaused && !finishing && p?.mustPause != true) segFeed?.onArFrame(frame, ar.session, p?.mlRateScale ?: 1.0)
+            if (!corePaused && !finishing && p?.mustPause != true) segFeed?.onArFrame(frame, uprightDeg, p?.mlRateScale ?: 1.0)
             maskView.onArFrame(frame)  // cheap no-op without masks
         }
         ar.onError = { msg -> arMessage = msg; refresh() }
-        hud = Hud(this, features)
-        hud.pauseEnabled = true
-        hud.button.setOnClickListener { if (session == null) start() else stop() }
-        hud.pauseButton.setOnClickListener { togglePause() }
+        hud = CaptureHud(this)
+        hud.onShutter = { if (session == null) start() else stop() }
+        hud.onPause = { togglePause() }
         hud.onVoiceToggle = { speech.enabled = !speech.enabled; hud.setVoice(speech.enabled) }
-        if (features.detector) hud.onBoxesToggle = { boxView.showBoxes = !boxView.showBoxes; hud.setBoxes(boxView.showBoxes) }
-        else boxView.visibility = android.view.View.GONE
-        if (features.segmentation) hud.onMasksToggle = { maskView.showMasks = !maskView.showMasks; hud.setMasks(maskView.showMasks) }
-        else maskView.visibility = android.view.View.GONE
-        research = ResearchLog(this)
+        boxView.visibility = if (features.detector && !features.segmentation) android.view.View.VISIBLE else android.view.View.GONE
+        hud.onMasksToggle = { setMasks(!maskView.showMasks) }
+        setMasks(userPrefs.masks && features.segmentation)
         if (features.voiceCommands) {
             val v = VoiceController(this, speech, voiceHost)
             v.onIntent = { research.onIntent(it.name) }
@@ -168,7 +169,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
             addView(hud.root, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         })
         if (!CameraPermission.granted(this)) CameraPermission.request(this)
-        hud.button.isEnabled = false
+        hud.shutterEnabled = false
         hud.setDetail("Checking for interrupted sessions...")
         Thread {
             val recovered = SessionManager.recoverInterrupted(this)
@@ -176,7 +177,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
                 recovering = false
                 recoveredNote = if (recovered.isEmpty()) null else "Recovered ${recovered.size} interrupted session(s)"
                 hud.setDetail(recoveredNote)
-                hud.button.isEnabled = session == null
+                hud.shutterEnabled = session == null
             }
         }.start()
     }
@@ -259,7 +260,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         // Consent keys (consent_version + consent_at + redaction_mode) are always passed together; no consent, no scan.
         val consentCfg = dev.capturekit.consent.ConsentStore.get(this).sessionConfig()
         if (consentCfg == null) {
-            startActivity(Intent(this, ConsentActivity::class.java).putExtra(ConsentActivity.EXTRA_START_SCAN, true))
+            startActivity(Intent(this, MainActivity::class.java))   // asks for consent before the next scan
             finish()
             return
         }
@@ -275,7 +276,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         val s = SessionManager(this, dir, listener = this, detectorEnabled = detector)
         // 8 core frame slots (default 4): absorbs ~800 ms worker stalls at 10 candidates/s before ErrFull.
         if (!s.start(mapOf<String, Any>("frame_slots" to 8) + consentCfg + FeatureFlags.extraConfig(understanding, features.recordImu) + extra)) {
-            hud.setBanner("Could not start the capture session. Check free storage and try again.", UiKit.Kind.ERROR)
+            hud.setBanner("Could not start the capture session. Check free storage and try again.", true)
             return
         }
         session = s
@@ -283,19 +284,8 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         objectsExpected = s.detectorActive && (understanding ?: 0) >= 1
         if (detectorWillRun && !s.detectorActive) Log.w(TAG, "detector model packaged but the detector did not start")
         boxView.clear()
-        hud.setBoxes(if (s.detectorActive && !research.unguided) boxView.showBoxes else null)
-        // Issue #8: off by default and off when the model files are missing (create returns null); not in the unguided arm.
-        // Objects need the detector (core overlay objects); without it the masks show floor / walls / ceiling only.
-        var seg: SegmentationScheduler? = null
-        seg = if (research.unguided) null else SegmentationScheduler.create(this, features.segmentation,
-            sink = { r -> if (recording && !corePaused && !finishing) maskView.setResult(r) },
-            // The worker turned itself off (model would not load / kept failing): drop the masks chip, bring the boxes back.
-            onDisabled = { runOnUiThread { if (segmentation != null && segmentation === seg) segmentationFailed() } })
-        segmentation = seg
-        segFeed = seg?.let { SegmentationFeed(it) }
-        maskView.clear()
-        hud.setMasks(if (seg != null) maskView.showMasks else null)   // replaces the boxes chip while shown
         ar.recording = true
+        maskView.clear()
         adapter = ARAdapter(s, 0L) { ar.session }
         sensors = SensorBridge(this, s).also { it.start() }
         thermal = ThermalAdapter(this) { p -> pushPlatform(s, p) }.also { it.start() }
@@ -329,7 +319,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         } else {
             val st = s.resume()
             if (st == Status.OK) { clearInstruction(); hud.setCoaching(scanPrompt()) }
-            else { Log.w(TAG, "resume refused: status ${UiKit.statusName(st)}"); hud.setBanner("Cannot resume yet: the phone needs to cool down or charge.", UiKit.Kind.WARN) }
+            else { Log.w(TAG, "resume refused: status ${UiKit.statusName(st)}"); hud.setBanner("Cannot resume yet: the phone needs to cool down or charge.") }
         }
     }
 
@@ -346,7 +336,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         if (!recording || research.unguided || !ReviewSheet.needed(room, features.guidance)) { finishScan(); return }
         if (!corePaused) {
             if (s.pause() != Status.OK) {
-                hud.setBanner("Could not pause the scan to review it. Press Finish again.", UiKit.Kind.WARN)
+                hud.setBanner("Could not pause the scan to review it. Press Finish again.")
                 return
             }
             corePaused = true   // synchronously, so onPause does not pause a second time
@@ -360,7 +350,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
                 reviewDialog = null
                 val st = s.resume()
                 if (st == Status.OK) { clearInstruction(); hud.setCoaching(scanPrompt()) }
-                else { Log.w(TAG, "resume refused: status ${UiKit.statusName(st)}"); hud.setBanner("Cannot resume yet: the phone needs to cool down or charge. Press Resume when it is ready.", UiKit.Kind.WARN) }
+                else { Log.w(TAG, "resume refused: status ${UiKit.statusName(st)}"); hud.setBanner("Cannot resume yet: the phone needs to cool down or charge. Press Resume when it is ready.") }
             },
             onFinish = { reviewDialog = null; finishScan() })
     }
@@ -372,9 +362,8 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         voice?.onPause()
         speech.stopNow()
         sensors?.stop(); thermal?.stop(); adapter = null
-        hud.button.isEnabled = false
-        hud.pauseButton.isEnabled = false
-        boxView.clear(); hud.setBoxes(null)
+        hud.shutterEnabled = false
+        boxView.clear()
         closeSegmentation()
         synchronized(recalLock) { recal = Recalibration() }
         hud.setRecalibrate(null)
@@ -384,55 +373,62 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         hud.setRecording(false)
         hud.setDetail(null)
         hud.setVoiceLine(null)
-        hud.setResult("Saving the scan...", UiKit.Kind.INFO)
+        hud.setResult("Saving the scan...")
         hud.setCoaching("Saving. Keep the app open")
         hud.haptic(true)
         val kf = keyframes
-        // Last room snapshot for the Review screen (Intent extras only; no bundle schema change).
+        // Last room snapshot: the recognised objects are listed with the scan (beside the bundle, no schema change).
         val room = overlay
-        val roomSurfaces = room?.let { RoomView.encodeSurfaces(it.surfaces) }
         Thread {
             val st = s.finish()
+            if (room != null && objectsExpected) FoundObjects.write(s.dir, dev.capturekit.guidance.ObjectSummary.text(room.objects, room.openings))
             research.end(s.dir, st, kf, elapsed, SystemClock.elapsedRealtime())   // field only; sibling file, after the bundle is closed
             runOnUiThread {
                 session = null
-                startActivity(Intent(this, ReviewActivity::class.java)
-                    .putExtra(ReviewActivity.EXTRA_DIR, s.dir.absolutePath)
-                    .putExtra(ReviewActivity.EXTRA_STATUS, st)
-                    .putExtra(ReviewActivity.EXTRA_ELAPSED_MS, elapsed)
-                    .putExtra(ReviewActivity.EXTRA_KEYFRAMES, kf)
-                    .putExtra(ReviewActivity.EXTRA_OBJECTS_EXPECTED, objectsExpected)
-                    .apply {
-                        if (room != null) {
-                            putExtra(ReviewActivity.EXTRA_SURFACES, roomSurfaces)
-                            putExtra(ReviewActivity.EXTRA_FLOOR, room.floorFound)
-                            putExtra(ReviewActivity.EXTRA_CEILING, room.ceilingFound || room.ceilingSeen)
-                            putExtra(ReviewActivity.EXTRA_WALLS_FOUND, ChecklistView.foundWalls(room))
-                            putExtra(ReviewActivity.EXTRA_SHELL, dev.capturekit.capture.EventParser.encodeShell(room.shell))
-                            putExtra(ReviewActivity.EXTRA_SHELL_CLOSED, room.shellClosed)
-                            putExtra(ReviewActivity.EXTRA_SPANS, dev.capturekit.capture.EventParser.encodeSpans(room.spans))
-                            putExtra(ReviewActivity.EXTRA_OBJECTS, dev.capturekit.capture.EventParser.encodeObjects(room.objects))
-                            putExtra(ReviewActivity.EXTRA_OPENINGS, dev.capturekit.capture.EventParser.encodeOpenings(room.openings))
-                        }
-                    })
+                startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(MainActivity.EXTRA_OPEN_SCAN, s.dir.path).putExtra(MainActivity.EXTRA_JUST_SCANNED, st == Status.OK))
                 finish()
             }
         }.start()
     }
 
-    /** Stops feeding frames, releases the model on its worker and hides the masks + chip. Main thread; idempotent. */
+    /** Opens the model once; it stays loaded while the screen lives, so switching masks off and on is instant. */
+    private fun ensureSegmentation() {
+        if (segmentation != null || research.unguided) return
+        var seg: SegmentationScheduler? = null
+        seg = SegmentationScheduler.create(this, features.segmentation,
+            sink = { r ->
+                if (!corePaused && !finishing && segmentation != null) { maskView.setResult(r); val n = r.masks.count { it.missed == 0 }; runOnUiThread { hud.setObjects(n) } }
+            },
+            onReady = { runOnUiThread { hud.setMasksReady() } },
+            // The worker turned itself off (model would not load / kept failing): masks off, detector boxes instead.
+            onDisabled = { runOnUiThread { if (segmentation != null && segmentation === seg) segmentationFailed() } })
+        segmentation = seg
+        seg?.warmUp()
+    }
+
+    /** User's mask switch; remembered. */
+    private fun setMasks(on: Boolean) {
+        if (finishing) return
+        if (!features.segmentation) { hud.setMasks(null); return }
+        userPrefs.masks = on
+        if (on) ensureSegmentation()
+        segFeed = if (on) segmentation?.let { SegmentationFeed(it) } else null
+        maskView.showMasks = on
+        if (!on) { maskView.clear(); hud.setObjects(0) }
+        hud.setMasks(if (segmentation != null || !on) on else null)
+    }
+
     private fun closeSegmentation() {
         segFeed = null
         segmentation?.close(); segmentation = null
-        maskView.clear(); hud.setMasks(null)
+        maskView.clear(); hud.setMasks(null); hud.setObjects(0)
     }
 
-    /** Main thread: segmentation disabled itself mid-scan. Masks + chip go; boxes return (onDetections feeds them again once segFeed is null). */
     private fun segmentationFailed() {
-        Log.w(TAG, "segmentation disabled itself: masks off, detector boxes back")
+        Log.w(TAG, "segmentation disabled itself: masks off")
         closeSegmentation()
-        val s = session
-        if (recording && !finishing) hud.setBoxes(if (s != null && s.detectorActive && !research.unguided) boxView.showBoxes else null)
+        if (features.detector) boxView.visibility = android.view.View.VISIBLE
     }
 
     private fun elapsedMs(): Long {
@@ -456,7 +452,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         hud.setStatus(trackState, trackFailure, if (recording && !corePaused && lastQuality >= 0) lastReasons else emptyList(),
             if (recording && p != null) p.level else 0, ar.live() || ar.lastFrameMs == 0L || ar.state != ArState.READY)
         if (hud.debugOn) session?.let { hud.setDebug(it.stats.hudLine()) }
-        hud.setUnderstanding(if (recording && !research.unguided) overlay else null)
+        hud.setUnderstanding(if (recording) overlay else null)
         // Recalibration card (issue #1): only while scanning; the unguided trial arm gets no guidance, but the core still
         // pauses keyframes there. A user pause hides it (the core keeps tracking the recovery and resumes it on Resume).
         val r = recal
@@ -465,12 +461,13 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         if (recording) {
             hud.setPaused(corePaused)
             hud.setRecInfo(elapsedMs())
+            hud.setPhotos(keyframes)
             if (!corePaused && instruction.isNotEmpty() && !research.unguided) {
                 // Guidance off: nothing replaces a safety prompt, so it expires back to the scan prompt (RECALIBRATE stays while recovering).
                 val recalibrating = r.active && instructionType == Recalibration.RECALIBRATE
                 val at = instructionAtMs
                 if (FeatureFlags.instructionStillShown(instruction, at, SystemClock.elapsedRealtime(), features.guidance, recalibrating))
-                    hud.setCoaching(instruction, instructionLong)
+                    hud.setCoaching(instruction)
                 else if (synchronized(recalLock) { (instructionAtMs == at).also { if (it) { instruction = ""; instructionLong = ""; instructionType = "" } } })
                     hud.setCoaching(scanPrompt())   // a prompt that arrived meanwhile is kept and shown at the next tick
             }
@@ -480,15 +477,15 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         val am = arMessage
         when {
             am != null && ar.state == ArState.NO_PERMISSION ->
-                hud.setBanner("Camera permission is needed to scan the room.", UiKit.Kind.ERROR, CameraPermission.retryLabel()) { CameraPermission.retry(this) }
+                hud.setBanner("Camera permission is needed to scan the room.", true, CameraPermission.retryLabel()) { CameraPermission.retry(this) }
             am != null && ar.state != ArState.READY ->
-                hud.setBanner(am, UiKit.Kind.ERROR, "Retry") { arMessage = null; ar.retry(); refresh() }
+                hud.setBanner(am, true, "Retry") { arMessage = null; ar.retry(); refresh() }
             // ADR 0035: kept here (not set once) because this `when` clears the banner on every tick.
             checkResult != null && !recording -> checkResult?.let { r ->
-                hud.setBanner(r.message, if (r.result == "fail") UiKit.Kind.ERROR else UiKit.Kind.WARN, "Re-check") { runCheck() }
+                hud.setBanner(r.message, r.result == "fail", "Re-check") { runCheck() }
             }
-            !speech.available && recording && !research.unguided -> hud.setBanner("Voice guidance is unavailable: no offline text-to-speech voice. On-screen prompts still work.", UiKit.Kind.INFO)
-            thermalMsg != null -> hud.setBanner(thermalMsg, UiKit.Kind.WARN)
+            !speech.available && recording && !research.unguided -> hud.setBanner("Voice guidance is unavailable: no offline text-to-speech voice. On-screen prompts still work.")
+            thermalMsg != null -> hud.setBanner(thermalMsg)
             else -> hud.setBanner(null)
         }
     }
@@ -533,7 +530,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
                     }
                 }
             }
-            is CoreEvent.Overlay -> { overlay = e; segFeed?.overlay = e }
+            is CoreEvent.Overlay -> overlay = e
             is CoreEvent.Governor -> lastGovernor = "${e.from}->${e.to} (${e.reason})"
             else -> {}
         }
@@ -556,6 +553,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
     override fun onResume() {
         super.onResume()
         arMessage = null
+        uprightDeg = SessionManager.defaultUprightRotation(this)
         ar.resume()
         arActive = true
         ui.post(tick)
@@ -566,7 +564,7 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
         if (hasFocus) UiKit.immersive(this)
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == VoiceController.REQ_CODE) { voice?.onPermissionResult(grantResults); return }
         if (CameraPermission.onResult(this, grantResults)) { arMessage = null; ar.resume() }
@@ -613,7 +611,6 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
             }.start()
         }
         segFeed = null; segmentation?.close(); segmentation = null
-        hud.release()
         voice?.release()
         speech.release()
         ar.close()
@@ -622,6 +619,6 @@ class CaptureActivity : Activity(), SessionManager.Listener, AlwaysDark {
 
     private companion object {
         const val STATE_PAUSED = 3; const val TAG = "CKCapture"
-        const val IDLE_PROMPT = "Press Start, then move slowly around the room"
+        const val IDLE_PROMPT = "Tap record, then walk slowly around the room"
     }
 }

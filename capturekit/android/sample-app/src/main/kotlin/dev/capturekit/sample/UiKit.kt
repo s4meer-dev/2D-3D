@@ -672,11 +672,10 @@ object CameraPermission {
     }
 
     /** Re-asks, or opens app settings once the system will no longer show the dialog. */
-    fun retry(a: Activity) {
-        if (blocked) {
-            a.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", a.packageName, null)))
-        } else request(a)
-    }
+    fun retry(a: Activity) { if (blocked) openSettings(a) else request(a) }
+
+    fun openSettings(a: Activity) =
+        a.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", a.packageName, null)))
 
     fun retryLabel() = if (blocked) "Open settings" else "Allow camera"
 }

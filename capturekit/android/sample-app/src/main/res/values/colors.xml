@@ -1,6 +1,7 @@
 <resources>
     <!-- Mirrors Tokens.LIGHT (bg, label); values-night mirrors Tokens.DARK. -->
-    <color name="ck_bg">#FFF2F2F7</color>
+    <color name="ck_bg">#FFF6F4EF</color>
     <color name="ck_label">#FF1D1D1F</color>
     <bool name="ck_light_bars">true</bool>
+    <color name="ck_icon_bg">#FFF6F4EF</color>
 </resources>

@@ -14,7 +14,13 @@ object Features {
     private const val TAG = "CKFeatures"
     @Volatile private var cached: FeatureFlags.Flags? = null
 
-    fun get(ctx: Context): FeatureFlags.Flags = cached ?: synchronized(this) {
+    /** Built-in flags with the user's own switches ([UserPrefs]) on top; read again for every scan. */
+    fun get(ctx: Context): FeatureFlags.Flags {
+        val u = UserPrefs(ctx)
+        return base(ctx).let { it.copy(guidance = it.guidance || u.guidance, voiceCommands = it.voiceCommands || u.voiceCommands) }
+    }
+
+    private fun base(ctx: Context): FeatureFlags.Flags = cached ?: synchronized(this) {
         cached ?: run {
             val debuggable = ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
             val props = if (debuggable) FeatureFlags.parseGetprop(getpropAll()) else emptyMap()
@@ -29,7 +35,7 @@ object Features {
     fun prefetch(ctx: Context) {
         if (cached != null) return
         val app = ctx.applicationContext
-        Thread({ get(app) }, "ck-features").start()
+        Thread({ base(app) }, "ck-features").start()
     }
 
     /** One `getprop` child process listing every property; streams closed, process destroyed; "" on any failure. */

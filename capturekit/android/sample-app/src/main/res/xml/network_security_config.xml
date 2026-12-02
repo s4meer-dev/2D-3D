@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The paired computer is a plain-HTTP server on the local network of the user (or the USB tunnel at 127.0.0.1). Its address
+     is not known at build time, so cleartext cannot be limited to a host here; the app talks to nothing else (ADR 0039). -->
+<network-security-config><base-config cleartextTrafficPermitted="true" /></network-security-config>
