@@ -72,6 +72,12 @@ android {
 
 dependencies {
     implementation(project(":capturekit"))
+    // Video to 3D recording with live highlights (ADR 0042)
+    implementation(libs.camerax.core)
+    implementation(libs.camerax.camera2)
+    implementation(libs.camerax.lifecycle)
+    implementation(libs.camerax.video)
+    implementation(libs.camerax.view)
     debugImplementation(libs.litert)
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

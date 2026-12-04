@@ -42,3 +42,5 @@ Architecture Decision Records (ADRs), one file per decision: NNNN-title.md.
 - [0038](0038-instance-masks.md) Live instance masks with RF-DETR-Seg; masks, detector and recalibration card on by default
 - [0039](0039-app-server-link.md) App talks to the roomscan-recon server directly; Compose UI; portrait capture
 - [0040](0040-scan-video.md) Scan video (H.264 + frame times); the backend picks frames from it
+- [0041](0041-video-to-3d.md) Video to 3D: any video, frames picked on the phone (overlap + sharpness), only they are sent; pose-free model on the server
+- [0042](0042-recorder-with-highlights.md) Video to 3D records in the app (CameraX) with smooth labelled object highlights; original video sent to the computer and savable

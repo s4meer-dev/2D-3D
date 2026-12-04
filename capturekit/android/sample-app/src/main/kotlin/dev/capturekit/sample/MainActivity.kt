@@ -47,6 +47,7 @@ import dev.capturekit.sample.ui.HomeScreen
 import dev.capturekit.sample.ui.Notice
 import dev.capturekit.sample.ui.ScanScreen
 import dev.capturekit.sample.ui.SettingsScreen
+import dev.capturekit.sample.ui.VideoSheet
 import dev.capturekit.sample.ui.WelcomeScreen
 import dev.capturekit.upload.UploadWorker
 import java.io.File
@@ -86,6 +87,10 @@ class MainActivity : ComponentActivity() {
         if (stack.lastOrNull() == Screen.Welcome) leaveWelcome()
     }
     private val askLan = registerForActivityResult(ActivityResultContracts.RequestPermission()) { lanOk = it }
+    private var videoSheet by mutableStateOf(false)
+    private val pickVideo = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) startVideoProject("gallery", send = true) { uri }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -94,6 +99,7 @@ class MainActivity : ComponentActivity() {
         Features.prefetch(this)
         stack.add(if (prefs.getBoolean(KEY_ONBOARDED, false)) Screen.Home else Screen.Welcome)
         openScanFrom(intent)
+        if (savedInstanceState == null) openSharedVideo(intent)
         refreshState()
         setContent { AppTheme { Root() } }
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { model.run() } }
@@ -103,7 +109,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); openScanFrom(intent) }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); openScanFrom(intent); openSharedVideo(intent) }
+
+    /** A video shared to the app. Only content:// links: a file:// path could point into this app's own private files. */
+    private fun openSharedVideo(i: Intent) {
+        if (i.action != Intent.ACTION_SEND || i.type?.startsWith("video/") != true) return
+        @Suppress("DEPRECATION")
+        val uri = (if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java) else i.getParcelableExtra(Intent.EXTRA_STREAM)) ?: return
+        i.action = Intent.ACTION_MAIN   // handled once, also across recreation
+        if (uri.scheme != android.content.ContentResolver.SCHEME_CONTENT) { say("This video cannot be opened."); return }
+        if (!prefs.getBoolean(KEY_ONBOARDED, false)) leaveWelcome()
+        if (!consent.hasConsent()) { push(Screen.Consent(false)); say("Accept the terms, then share the video again."); return }
+        startVideoProject("gallery", send = false) { uri }   // another app asked: the user taps "Build 3D model"
+    }
 
     override fun onResume() { super.onResume(); refreshState(); model.refreshSoon(); checkAr(6) }
 
@@ -152,6 +170,38 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Video to 3D: needs consent like a scan; then record (camera permission) or pick. */
+    private fun openVideo() {
+        if (!consent.hasConsent()) { push(Screen.Consent(false)); return }
+        videoSheet = true
+    }
+
+    private fun recordVideoNow() {
+        videoSheet = false
+        if (model.busyPreparing) { say("Another video is still being prepared. Try again when it is done."); return }
+        if (!cameraOk) { askCamera.launch(Manifest.permission.CAMERA); return }
+        try {   // our own recorder: live object highlights while filming (ADR 0042)
+            val dir = VideoLibrary.create(this, "camera", "Video")
+            startActivity(Intent(this, VideoRecordActivity::class.java).putExtra(VideoRecordActivity.EXTRA_DIR, dir.path))
+        } catch (e: Exception) { Log.w(TAG, "record", e); say("The camera could not be opened: ${e.message}") }
+    }
+
+    private fun pickVideoNow() {
+        videoSheet = false
+        pickVideo.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+    }
+
+    private fun startVideoProject(kind: String, send: Boolean, source: () -> android.net.Uri) {
+        if (model.busyPreparing) { say("Another video is still being prepared. Try again when it is done."); return }
+        lifecycleScope.launch {
+            try {
+                val dir = withContext(Dispatchers.IO) { VideoLibrary.create(this@MainActivity, kind, "Video") }
+                model.extract(dir, source(), send)
+                stack.add(Screen.Scan(dir.path))
+            } catch (e: java.io.IOException) { say(e.message ?: "The video could not be used.") }
+        }
+    }
+
     private fun setUpload(on: Boolean) { model.setUploadAllowed(on); uploadAllowed = consent.uploadAllowed() }
 
     @Composable
@@ -161,13 +211,14 @@ class MainActivity : ComponentActivity() {
         Box(Modifier.fillMaxSize().background(Ck.c.bg)) {
             AnimatedContent(top, transitionSpec = { (fadeIn(tween(220)) + slideInHorizontally(tween(260)) { it / 14 }) togetherWith fadeOut(tween(120)) }, label = "screen") { s -> Content(s) }
         }
+        if (videoSheet) VideoSheet({ videoSheet = false }, ::recordVideoNow, ::pickVideoNow)
     }
 
     @Composable
     private fun Content(s: Screen) {
         when (s) {
             Screen.Welcome -> WelcomeScreen(cameraOk) { if (cameraOk) leaveWelcome() else askCamera.launch(Manifest.permission.CAMERA) }
-            Screen.Home -> HomeScreen(model, { Alerts() }, ::startScan, { push(Screen.Scan(it.dir.path)) }, { push(Screen.Settings) }, { push(Screen.Connect) })
+            Screen.Home -> HomeScreen(model, { Alerts() }, ::startScan, ::openVideo, { push(Screen.Scan(it.dir.path)) }, { push(Screen.Settings) }, { push(Screen.Connect) })
             Screen.Settings -> SettingsScreen(model, version(), consentGiven, uploadAllowed, ::setUpload, ::pop, { push(Screen.Connect) }, { push(Screen.Consent(false)) },
                 { consent.revoke(); UploadWorker.cancelAll(this); refreshState() }, developerItems())
             Screen.Connect -> ConnectScreen(model, ::pop, { if (consentGiven && !uploadAllowed) setUpload(true); say("Connected. Finished scans are sent to this computer."); pop() }, lanOk) { askLan.launch(PERMISSION_LAN) }
@@ -176,7 +227,7 @@ class MainActivity : ComponentActivity() {
             }, ::pop)
             is Screen.Scan -> {
                 val scan = model.scans?.firstOrNull { it.dir.path == s.dir }
-                if (scan != null) ScanScreen(model, scan, ::pop, { push(Screen.Connect) }, ::startScan, { setUpload(true); model.send(scan) }, uploadAllowed, ::say)
+                if (scan != null) ScanScreen(model, scan, ::pop, { push(Screen.Connect) }, if (scan.video) ::openVideo else ::startScan, { setUpload(true); model.send(scan) }, uploadAllowed, ::say)
                 else Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator(color = Ck.c.accent) }   // the library is still being read
             }
         }

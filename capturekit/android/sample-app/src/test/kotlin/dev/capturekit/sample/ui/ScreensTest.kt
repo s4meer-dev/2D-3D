@@ -17,6 +17,9 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -99,17 +102,19 @@ class ScreensTest {
             scan("Kitchen", Stage.PROCESSING, remote("id-Kitchen", RemoteState.PROCESSING, "Building 3D geometry", 0.56f), date = "Today, 17:02"),
             scan("Hallway", Stage.TOO_FEW_PHOTOS, photos = 7, date = "Yesterday, 21:58"),
         ), LinkState("STUDIO-PC", true, false))
-        var scanned = 0; var opened: ScanItem? = null
-        show(night) { HomeScreen(model, {}, { scanned++ }, { opened = it }, {}, {}) }
-        rule.onNodeWithText("Your rooms").assertIsDisplayed()
+        var scanned = 0; var videos = 0; var opened: ScanItem? = null
+        show(night) { HomeScreen(model, {}, { scanned++ }, { videos++ }, { opened = it }, {}, {}) }
+        rule.onNodeWithText("Your models").assertIsDisplayed()
         rule.onNodeWithText("STUDIO-PC").assertIsDisplayed()
         rule.onNodeWithText("24.9 m²").assertIsDisplayed()
         Thread.sleep(300); rule.waitForIdle()
         shot(if (night) "home_night" else "home")
         rule.onNodeWithText("Scan a room").performClick()
+        rule.onNodeWithText("Video to 3D").performClick()
         rule.onNodeWithText("Living room").performClick()
         rule.waitForIdle()
         assertEquals(1, scanned)
+        assertEquals(1, videos)
         assertEquals("Living room", opened?.name)
     }
 
@@ -119,8 +124,8 @@ class ScreensTest {
     @Test fun homeEmpty() {
         setScans(emptyList(), LinkState())
         var connect = 0
-        show { HomeScreen(model, {}, {}, {}, {}, { connect++ }) }
-        rule.onNodeWithText("No rooms yet").assertIsDisplayed()
+        show { HomeScreen(model, {}, {}, {}, {}, {}, { connect++ }) }
+        rule.onNodeWithText("Nothing here yet").assertIsDisplayed()
         shot("home_empty")
         rule.onNodeWithText("Connect a computer").performClick()
         assertEquals(1, connect)
@@ -195,7 +200,11 @@ class ScreensTest {
         var accepted: Boolean? = null
         show { ConsentScreen(text, false, { up, _ -> accepted = up }, {}) }
         val accept = rule.onNode(hasText("Accept and continue") and hasClickAction())
-        accept.assertIsNotEnabled()
+        rule.waitForIdle()
+        // Text measuring differs between machines: when it all fits, there is nothing left to read and Accept is on.
+        val range = rule.onAllNodes(hasScrollAction()).fetchSemanticsNodes()
+            .firstNotNullOfOrNull { it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) }
+        if (range != null && range.maxValue() > 0f) accept.assertIsNotEnabled() else accept.assertIsEnabled()
         shot("consent")
         rule.onNodeWithText("Allow anonymous reports").performScrollTo()
         rule.onNode(hasText("Allow sending finished scans")).performClick()

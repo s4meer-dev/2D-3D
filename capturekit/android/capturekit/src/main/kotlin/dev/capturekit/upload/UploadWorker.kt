@@ -14,6 +14,7 @@ import androidx.work.workDataOf
 import dev.capturekit.backend.ScanZip
 import dev.capturekit.backend.ServerLink
 import dev.capturekit.consent.ConsentStore
+import dev.capturekit.video.FrameSet
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -28,6 +29,8 @@ private class UploadAborted : RuntimeException()
 class UploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
     override fun doWork(): Result {
         val dir = File(inputData.getString(KEY_DIR) ?: return Result.failure())
+        if (inputData.getBoolean(KEY_VIDEO, false)) return doVideo(dir)
+        if (FrameSet.isFrameSet(dir)) return doFrameSet(dir)
         val manifest = File(dir, UploadPlan.MANIFEST)
         if (!manifest.exists()) return fail("This scan was not saved completely.")
         val json = manifest.readText()
@@ -40,18 +43,62 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params)
         val id = UploadPlan.bundleId(json) ?: return fail("This scan has no id.")
         val server = ServerLink.paired(applicationContext) ?: return fail("No computer is paired.")
         val route = ServerLink.route(applicationContext) ?: return retry("Waiting for ${server.name}")
+        return sendSafely(dir, id, server.token, route.base) { ScanZip.pack(dir, it) }
+    }
+
+    /** A frame set from a video (no scan check to pass; consent still applies). */
+    private fun doFrameSet(dir: File): Result {
+        if (!consent()) return fail("Sending scans is turned off.")
+        val info = try { FrameSet.read(File(dir, FrameSet.MANIFEST).readText()) } catch (_: java.io.IOException) { null }
+            ?: return fail("The frames of this video were not saved completely.")
+        val server = ServerLink.paired(applicationContext) ?: return fail("No computer is paired.")
+        val route = ServerLink.route(applicationContext) ?: return retry("Waiting for ${server.name}")
+        val r = sendSafely(dir, info.id, server.token, route.base) { ScanZip.packFrameSet(dir, it) }
+        if (r is Result.Success) enqueueVideo(applicationContext, dir, inputData.getString(KEY_NAME) ?: "")
+        return r
+    }
+
+    /**
+     * The original video of a frame set, sent after the frames so the model starts at once; the computer keeps it beside
+     * the job (dashboard player, downloads). A copy made only for sending is deleted afterwards ([SOURCE_KEEP] marks a
+     * video the app recorded itself, which stays).
+     */
+    private fun doVideo(dir: File): Result {
+        val video = File(dir, SOURCE_VIDEO)
+        if (!video.isFile || videoSentMarker(dir).exists()) return Result.success()
+        if (!consent()) return fail("Sending scans is turned off.")
+        val info = try { FrameSet.read(File(dir, FrameSet.MANIFEST).readText()) } catch (_: java.io.IOException) { null } ?: return Result.success()
+        val server = ServerLink.paired(applicationContext) ?: return fail("No computer is paired.")
+        val route = ServerLink.route(applicationContext) ?: return retry("Waiting for ${server.name}")
         return try {
-            send(dir, zipFor(applicationContext, dir), id, route.base, server.token)
+            val up = TusUploader(applicationContext, route.base, server.token, chunkSize = 1 shl 20, onProgress = { _, _ -> if (isStopped || !consent()) throw UploadAborted() })
+            when (val o = up.upload(video, info.id, UploadPlan.sha256(video), inputData.getString(KEY_NAME) ?: "", ServerLink.deviceName(), "source_video")) {
+                is TusUploader.Outcome.Complete -> {
+                    try { videoSentMarker(dir).writeText("sent") } catch (_: java.io.IOException) {}
+                    if (!File(dir, SOURCE_KEEP).exists()) video.delete()
+                    Result.success()
+                }
+                is TusUploader.Outcome.Retry -> retry(o.reason)
+                is TusUploader.Outcome.Failed -> fail(o.reason)
+            }
         } catch (_: UploadAborted) {
             if (isStopped) Result.failure() else fail("Sending scans is turned off.")
         } catch (e: java.io.IOException) {
-            retry(e.message ?: "The scan could not be read")
+            retry(e.message ?: "The video could not be read")
         }
     }
 
-    private fun send(dir: File, zip: File, id: String, base: String, token: String): Result {
+    private fun sendSafely(dir: File, id: String, token: String, base: String, pack: (File) -> Unit): Result = try {
+        send(dir, zipFor(applicationContext, dir), id, base, token, pack)
+    } catch (_: UploadAborted) {
+        if (isStopped) Result.failure() else fail("Sending scans is turned off.")
+    } catch (e: java.io.IOException) {
+        retry(e.message ?: "The scan could not be read")
+    }
+
+    private fun send(dir: File, zip: File, id: String, base: String, token: String, pack: (File) -> Unit): Result {
         setProgressAsync(workDataOf(KEY_PROGRESS to 0))
-        if (!zip.exists()) ScanZip.pack(dir, zip)
+        if (!zip.exists()) pack(zip)
         var last = -1
         val up = TusUploader(applicationContext, base, token, onProgress = { done, total ->
             if (isStopped || !consent()) throw UploadAborted()
@@ -75,6 +122,25 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params)
 
     companion object {
         const val KEY_DIR = "dir"; const val KEY_NAME = "name"; const val KEY_ERROR = "error"; const val KEY_PROGRESS = "progress"
+        private const val KEY_VIDEO = "video"
+        /** A frame set's original video, sent after its frames. */
+        const val SOURCE_VIDEO = "source.mp4"
+        /** Present when the app recorded the video itself: it stays on the phone after sending. */
+        const val SOURCE_KEEP = "source.keep"
+
+        fun videoSentMarker(dir: File) = File(dir, ".video_sent")
+
+        /** Sends [dir]'s original video in the background (its own job: never holds up the frames). */
+        fun enqueueVideo(ctx: Context, dir: File, name: String) {
+            if (!File(dir, SOURCE_VIDEO).isFile || videoSentMarker(dir).exists()) return
+            val req = OneTimeWorkRequestBuilder<UploadWorker>()
+                .setInputData(workDataOf(KEY_DIR to dir.absolutePath, KEY_NAME to name, KEY_VIDEO to true))
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.NOT_REQUIRED).build())
+                .addTag(TAG)
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
+                .build()
+            WorkManager.getInstance(ctx).enqueueUniqueWork("video-${dir.name}", ExistingWorkPolicy.KEEP, req)
+        }
         private const val TAG = "capturekit-upload"
 
         private fun name(bundle: File) = "upload-${bundle.name}"
@@ -101,6 +167,7 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params)
         /** Stops one upload and forgets that it was sent (scan deleted). */
         fun cancel(ctx: Context, bundle: File) {
             WorkManager.getInstance(ctx).cancelUniqueWork(name(bundle))
+            WorkManager.getInstance(ctx).cancelUniqueWork("video-${bundle.name}")
             UploadPolicy.verifiedMarker(bundle).delete()
             zipFor(ctx, bundle).delete()
         }

@@ -39,12 +39,30 @@ object ServerLink {
     fun save(ctx: Context, s: PairedServer) { prefs(ctx).edit().putString("id", s.id).putString("name", s.name).putString("url", s.url).putString("token", s.token).commit() }
     fun forget(ctx: Context) { prefs(ctx).edit().clear().commit() }
 
-    /** A client for the paired computer on whichever route answers now, or null (not paired / not reachable). Blocking. */
+    @Volatile private var lastSearchMs = 0L
+    private const val SEARCH_EVERY_MS = 15_000L
+
+    /**
+     * A client for the paired computer on whichever route answers now, or null (not paired / not reachable). Blocking.
+     * Tries the last address and the USB cable; when neither answers, looks for the same computer (by its id) on the
+     * network at most every [SEARCH_EVERY_MS] and remembers its new address (routers hand out new ones).
+     */
     fun route(ctx: Context): BackendClient? {
         val s = paired(ctx) ?: return null
         for (url in listOf(s.url, USB_URL).distinct()) {
             val h = BackendClient(url).health() ?: continue
             if (h.id == s.id) return BackendClient(url, s.token)   // never send the token to another computer
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastSearchMs < SEARCH_EVERY_MS) return null
+        lastSearchMs = now
+        for (f in discover(1_200)) {
+            if (f.usb || f.url == s.url) continue
+            val h = BackendClient(f.url).health() ?: continue
+            if (h.id == s.id) {
+                save(ctx, s.copy(url = f.url))
+                return BackendClient(f.url, s.token)
+            }
         }
         return null
     }

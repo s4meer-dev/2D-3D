@@ -21,7 +21,7 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import dev.capturekit.sample.R
 
-/** Warm paper / night graphite with one deep teal accent. Colour means status or action, nothing else. */
+/** Cool slate neutrals with one indigo accent (the same as the Studio dashboard). Colour means status or action, nothing else. */
 @Immutable
 data class Colors(
     val bg: Color, val surface: Color, val surface2: Color, val line: Color,
@@ -31,17 +31,17 @@ data class Colors(
 )
 
 val LightColors = Colors(
-    bg = Color(0xFFF6F4EF), surface = Color(0xFFFFFFFF), surface2 = Color(0xFFECE9E2), line = Color(0xFFE2DED5),
-    ink = Color(0xFF17191C), soft = Color(0xFF5F636A),
-    accent = Color(0xFF0B7263), onAccent = Color(0xFFFFFFFF), accentSoft = Color(0xFFD8ECE7),
-    warn = Color(0xFF9A5B00), bad = Color(0xFFB3322A),
+    bg = Color(0xFFF4F5F9), surface = Color(0xFFFFFFFF), surface2 = Color(0xFFECEEF4), line = Color(0xFFE2E5EE),
+    ink = Color(0xFF141720), soft = Color(0xFF5C6373),
+    accent = Color(0xFF4B4FD8), onAccent = Color(0xFFFFFFFF), accentSoft = Color(0xFFE5E6FB),
+    warn = Color(0xFF9A5800), bad = Color(0xFFC2362B),
 )
 
 val NightColors = Colors(
-    bg = Color(0xFF0E1012), surface = Color(0xFF171A1D), surface2 = Color(0xFF23272B), line = Color(0xFF2B3035),
-    ink = Color(0xFFF3F2EE), soft = Color(0xFFA0A6AD),
-    accent = Color(0xFF56D8BF), onAccent = Color(0xFF04231D), accentSoft = Color(0xFF14352F),
-    warn = Color(0xFFF0B45A), bad = Color(0xFFFF8A80),
+    bg = Color(0xFF0B0C11), surface = Color(0xFF14161D), surface2 = Color(0xFF1D2029), line = Color(0xFF262A34),
+    ink = Color(0xFFF1F2F7), soft = Color(0xFF9AA0AE),
+    accent = Color(0xFF8E90FF), onAccent = Color(0xFF0E0F2E), accentSoft = Color(0xFF22244D),
+    warn = Color(0xFFF2B45B), bad = Color(0xFFFF8A80),
 )
 
 @OptIn(ExperimentalTextApi::class)

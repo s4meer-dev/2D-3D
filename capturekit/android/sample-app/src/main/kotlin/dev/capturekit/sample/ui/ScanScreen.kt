@@ -69,6 +69,7 @@ import dev.capturekit.sample.R
 import dev.capturekit.sample.FoundObjects
 import dev.capturekit.sample.ScanUi
 import dev.capturekit.sample.UiKit
+import dev.capturekit.sample.Saver
 import dev.capturekit.sample.viewer.RoomModel
 import dev.capturekit.sample.viewer.RoomViewer
 import dev.capturekit.verdict.VerdictText
@@ -81,6 +82,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private enum class Tab(val label: String) { MODEL("3D model"), PLAN("Floor plan"), PHOTOS("Photos") }
+
+private fun tabsFor(s: ScanItem) = if (s.video) listOf(Tab.MODEL, Tab.PHOTOS) else Tab.entries
 
 /** Everything about one scan: the 3D model, plan, photos, measurements, and what to do next. */
 @Composable
@@ -107,7 +110,7 @@ fun ScanScreen(model: AppModel, s: ScanItem, onBack: () -> Unit, onConnect: () -
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = insets.calculateBottomPadding() + 28.dp)) {
             if (s.stage == Stage.READY) {
-                Tabs(tab) { tab = it }
+                Tabs(tab, tabsFor(s), s.video) { tab = it }
                 Spacer(Modifier.height(12.dp))
                 Crossfade(tab, label = "tab") { t ->
                     when (t) {
@@ -117,6 +120,8 @@ fun ScanScreen(model: AppModel, s: ScanItem, onBack: () -> Unit, onConnect: () -
                     }
                 }
                 summary?.let { Measurements(it) }
+                if (s.video) T("Built from ${summary?.photosUsed ?: s.photos} frames of your video. Sizes are relative: a video alone has no real-world scale.",
+                    Type.small, Ck.c.soft, Modifier.padding(top = 12.dp))
                 ShareRow(model, s, onMessage)
                 summary?.let { ModelNotes(it) }
             } else {
@@ -129,16 +134,21 @@ fun ScanScreen(model: AppModel, s: ScanItem, onBack: () -> Unit, onConnect: () -
         }
     }
     if (menu) ScanMenu(s, { menu = false }, onRename = { model.rename(s, it) }, onDelete = { onBack(); model.delete(s) }, onShareScan = {
-        scope.launch { shareFile(ctx, withContext(Dispatchers.IO) { File(ctx.cacheDir, "share/${s.dir.name}.zip").also { z -> dev.capturekit.backend.ScanZip.pack(s.dir, z) } }, "application/zip") }
+        scope.launch {
+            try {
+                shareFile(ctx, withContext(Dispatchers.IO) { File(ctx.cacheDir, "share/${s.dir.name}.zip").also { z ->
+                    if (s.video) dev.capturekit.backend.ScanZip.packFrameSet(s.dir, z) else dev.capturekit.backend.ScanZip.pack(s.dir, z) } }, "application/zip")
+            } catch (e: IOException) { onMessage(e.message ?: "Sharing failed.") }
+        }
     })
 }
 
 @Composable
-private fun Tabs(tab: Tab, onTab: (Tab) -> Unit) {
+private fun Tabs(tab: Tab, tabs: List<Tab>, video: Boolean, onTab: (Tab) -> Unit) {
     val c = Ck.c
     Row(Modifier.fillMaxWidth().background(c.surface2, CircleShape).padding(4.dp)) {
-        for (t in Tab.entries) Box(Modifier.weight(1f).press({ onTab(t) }, CircleShape).background(if (t == tab) c.surface else c.surface2, CircleShape).padding(vertical = 10.dp), Alignment.Center) {
-            T(t.label, Type.smallStrong, if (t == tab) c.ink else c.soft, maxLines = 1)
+        for (t in tabs) Box(Modifier.weight(1f).press({ onTab(t) }, CircleShape).background(if (t == tab) c.surface else c.surface2, CircleShape).padding(vertical = 10.dp), Alignment.Center) {
+            T(if (video && t == Tab.PHOTOS) "Frames" else t.label, Type.smallStrong, if (t == tab) c.ink else c.soft, maxLines = 1)
         }
     }
 }
@@ -208,9 +218,9 @@ private fun PlanPane(plan: FloorPlan?) {
 
 @Composable
 private fun PhotosPane(model: AppModel, s: ScanItem) {
-    val files by produceState(emptyList<File>(), s.dir.path) { value = withContext(Dispatchers.IO) { model.photos(s) } }
+    val files by produceState(emptyList<File>(), s.dir.path, s.stage) { value = withContext(Dispatchers.IO) { model.photos(s) } }
     Box(Modifier.fillMaxWidth().aspectRatio(0.92f).clip(CardShape).background(Ck.c.surface2)) {
-        if (files.isEmpty()) Box(Modifier.fillMaxSize(), Alignment.Center) { T("No photos in this scan", Type.small, Ck.c.soft) }
+        if (files.isEmpty()) Box(Modifier.fillMaxSize(), Alignment.Center) { T(if (s.video) "The frames appear here once they are picked" else "No photos in this scan", Type.small, Ck.c.soft) }
         LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             items(files, key = { it.name }) { f ->
                 val b = bitmap(f.path) { model.image(f, 320, model.upright(s)) }
@@ -236,25 +246,48 @@ private fun Measurements(m: ScanSummary) {
     }
 }
 
+/** One file the user can keep: the result name on the computer (or a local file), what to call it, its type. */
+private class Keep(val title: String, val sub: String, val ext: String, val mime: String, val remote: String?, val local: File?)
+
+/** Every result of the scan, each with Save (to Downloads / Movies) and Share. */
 @Composable
 private fun ShareRow(model: AppModel, s: ScanItem, onMessage: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var busy by remember { mutableStateOf(false) }
-    fun share(name: String, mime: String) {
-        if (busy) return
-        busy = true
+    var busy by remember { mutableStateOf<String?>(null) }
+    val files = s.remote?.files.orEmpty()
+    val video = File(s.dir, dev.capturekit.upload.UploadWorker.SOURCE_VIDEO).takeIf { it.isFile }
+    val keep = listOfNotNull(
+        files["room.glb"]?.let { Keep("3D model", "glTF · ${UiKit.humanSize(it)} · opens in most 3D apps", "glb", "model/gltf-binary", "room.glb", null) },
+        files["model.ply"]?.let { Keep("Point cloud", "PLY · ${UiKit.humanSize(it)}", "ply", "application/octet-stream", "model.ply", null) },
+        files["plan.svg"]?.let { Keep("Floor plan", "SVG · ${UiKit.humanSize(it)}", "svg", "image/svg+xml", "plan.svg", null) },
+        files["plan.dxf"]?.let { Keep("CAD plan", "DXF · ${UiKit.humanSize(it)}", "dxf", "application/dxf", "plan.dxf", null) },
+        video?.let { Keep("Original video", "MP4 · ${UiKit.humanSize(it.length())}", "mp4", "video/mp4", null, it) },
+    )
+    if (keep.isEmpty()) return
+    fun run(k: Keep, save: Boolean) {
+        if (busy != null) return
+        busy = k.title
         scope.launch {
             try {
-                val f = withContext(Dispatchers.IO) { model.result(s.id, name).copyTo(File(ctx.cacheDir, "share/${s.name.replace(Regex("[^A-Za-z0-9 _-]"), "")} $name"), true) }
-                shareFile(ctx, f, mime)
-            } catch (e: IOException) { onMessage(e.message ?: "Sharing failed.") } finally { busy = false }
+                val f = withContext(Dispatchers.IO) { k.local ?: model.result(s.id, k.remote!!) }
+                val name = "${s.name} ${k.title}.${k.ext}"
+                if (save && Saver.canSave()) onMessage("Saved to " + withContext(Dispatchers.IO) { Saver.save(ctx, f, name, k.mime) })
+                else shareFile(ctx, withContext(Dispatchers.IO) { f.copyTo(File(ctx.cacheDir, "share/" + Saver.safe(name)), true) }, k.mime)
+            } catch (e: IOException) { onMessage(e.message ?: "That did not work. Try again.") } finally { busy = null }
         }
     }
-    val files = s.remote?.files?.keys
-    Row(Modifier.fillMaxWidth().padding(top = 14.dp), Arrangement.spacedBy(10.dp)) {
-        if (files == null || "room.glb" in files) Btn("3D file", { share("room.glb", "model/gltf-binary") }, Modifier.weight(1f), Kind.TONAL, !busy, R.drawable.ic_share)
-        if (files == null || "plan.dxf" in files) Btn("CAD plan", { share("plan.dxf", "application/dxf") }, Modifier.weight(1f), Kind.TONAL, !busy, R.drawable.ic_share)
+    SectionTitle("Files")
+    Group {
+        for ((i, k) in keep.withIndex()) {
+            if (i > 0) Line()
+            SettingRow(k.title, if (busy == k.title) "Preparing…" else k.sub) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (Saver.canSave()) RoundIcon(R.drawable.ic_download, "Save ${k.title} to this phone", { run(k, true) }, size = 40.dp, bg = Ck.c.accentSoft, tint = Ck.c.accent)
+                    RoundIcon(R.drawable.ic_share, "Share ${k.title}", { run(k, false) }, size = 40.dp, bg = Ck.c.surface2)
+                }
+            }
+        }
     }
 }
 
@@ -280,8 +313,22 @@ private fun NextStep(model: AppModel, s: ScanItem, allowed: Boolean, onConnect: 
                     }, Type.body, modifier = Modifier.padding(top = 10.dp))
                     Btn("Scan again", onScanAgain, Modifier.fillMaxWidth().padding(top = 18.dp))
                 }
+                Stage.PREPARING -> {
+                    val f = model.preparing[s.dir.path] ?: 0f
+                    Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        T("${(f * 100).toInt()} %", Type.bigNum, modifier = Modifier.weight(1f))
+                        CircularProgressIndicator(Modifier.size(22.dp), Ck.c.accent, 2.5.dp)
+                    }
+                    ProgressBar(f, Modifier.padding(top = 12.dp))
+                    T(if (f < 0.8f) "Reading the video and scoring every moment for sharpness and movement." else "Saving the chosen frames.",
+                        Type.small, Ck.c.soft, Modifier.padding(top = 12.dp))
+                }
+                Stage.PREP_FAILED -> {
+                    T(s.error ?: "The video could not be read.", Type.body, modifier = Modifier.padding(top = 10.dp))
+                    Btn("Try another video", onScanAgain, Modifier.fillMaxWidth().padding(top = 18.dp))
+                }
                 Stage.ON_PHONE, Stage.SEND_FAILED -> {
-                    T(when { pc == null -> "Connect your computer to turn this scan into a 3D model."; !allowed -> "Sending scans is turned off."; else -> "Ready to become a 3D model." }, Type.body, modifier = Modifier.padding(top = 10.dp))
+                    T(when { pc == null -> "Connect your computer to turn this ${if (s.video) "video" else "scan"} into a 3D model."; !allowed -> "Sending scans is turned off."; else -> "Ready to become a 3D model." }, Type.body, modifier = Modifier.padding(top = 10.dp))
                     when {
                         pc == null -> Btn("Connect a computer", onConnect, Modifier.fillMaxWidth().padding(top = 18.dp))
                         !allowed -> Btn("Allow sending", onAllow, Modifier.fillMaxWidth().padding(top = 18.dp))
@@ -303,7 +350,7 @@ private fun NextStep(model: AppModel, s: ScanItem, allowed: Boolean, onConnect: 
                 Stage.FAILED -> {
                     T(s.remote?.error ?: "The computer could not build the model.", Type.body, modifier = Modifier.padding(top = 10.dp))
                     Btn("Try again", onRetry, Modifier.fillMaxWidth().padding(top = 18.dp))
-                    Btn("Scan again", onScanAgain, Modifier.fillMaxWidth().padding(top = 4.dp), Kind.QUIET)
+                    Btn(if (s.video) "Try another video" else "Scan again", onScanAgain, Modifier.fillMaxWidth().padding(top = 4.dp), Kind.QUIET)
                 }
                 Stage.READY -> {}
             }
@@ -336,7 +383,7 @@ private fun Details(s: ScanItem) {
     SectionTitle("Details")
     Group {
         found?.let { SettingRow("Recognised", it); Line() }
-        val rows = listOfNotNull("Photos" to "${s.photos}", s.durationMs?.let { "Duration" to mmss(it) }, "Size" to UiKit.humanSize(s.sizeBytes))
+        val rows = listOfNotNull((if (s.video) "Frames picked" else "Photos") to "${s.photos}", s.durationMs?.let { "Duration" to mmss(it) }, "Size" to UiKit.humanSize(s.sizeBytes))
         for ((i, r) in rows.withIndex()) { if (i > 0) Line(); SettingRow(r.first) { T(r.second, Type.num, Ck.c.soft) } }
     }
 }

@@ -37,10 +37,11 @@ class TusUploader(
         data class Failed(val reason: String) : Outcome()
     }
 
-    fun upload(zip: File, bundleId: String, sha256: String, name: String, device: String): Outcome {
+    /** [kind]: "capture" (a scan or frame set to process) or "source_video" (the original video of an existing job). */
+    fun upload(zip: File, bundleId: String, sha256: String, name: String, device: String, kind: String = "capture"): Outcome {
         val up = TusUpload(zip).apply {
-            metadata = mapOf("bundle_id" to bundleId, "sha256" to sha256, "name" to name, "device" to device)
-            fingerprint = "$sha256@$baseUrl"   // the same scan on another route is another upload
+            metadata = mapOf("bundle_id" to bundleId, "sha256" to sha256, "name" to name, "device" to device, "kind" to kind)
+            fingerprint = "$kind:$sha256@$baseUrl"   // the same file on another route is another upload
         }
         return try {
             object : TusExecutor() {
@@ -66,6 +67,7 @@ class TusUploader(
             409 -> { store.remove(up.fingerprint); Outcome.Retry("the computer is busy with this scan") }
             460, 404, 410 -> { store.remove(up.fingerprint); Outcome.Retry("starting the upload again") }
             413 -> Outcome.Failed("The scan is too large for the computer.")
+            422 -> Outcome.Failed("The computer no longer has this job.")
             423 -> Outcome.Retry("another upload of this scan is running")
             507 -> Outcome.Failed("The computer has too little free disk space.")
             else -> Outcome.Retry(e.message ?: "upload protocol error")

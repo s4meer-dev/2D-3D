@@ -51,6 +51,8 @@ fun stageText(s: ScanItem, computer: String?): Pair<String, Color> {
         Stage.UNFINISHED -> "Not saved completely" to c.bad
         Stage.CHECK_FAILED -> "Needs another pass" to c.bad
         Stage.TOO_FEW_PHOTOS -> "Too short for a 3D model" to c.warn
+        Stage.PREPARING -> "Picking the best frames" to c.accent
+        Stage.PREP_FAILED -> (s.error ?: "The video could not be read") to c.bad
         Stage.ON_PHONE -> "On this phone" to c.soft
         Stage.WAITING -> "Waiting for $pc" to c.warn
         Stage.SENDING -> "Sending to $pc" to c.accent
@@ -68,12 +70,12 @@ fun meters(v: Double) = String.format(Locale.US, "%.2f m", v)
 fun mmss(ms: Long) = String.format(Locale.US, "%d:%02d", ms / 60000, ms / 1000 % 60)
 
 @Composable
-fun HomeScreen(model: AppModel, alerts: @Composable () -> Unit, onScan: () -> Unit, onOpen: (ScanItem) -> Unit, onSettings: () -> Unit, onConnect: () -> Unit) {
+fun HomeScreen(model: AppModel, alerts: @Composable () -> Unit, onScan: () -> Unit, onVideo: () -> Unit, onOpen: (ScanItem) -> Unit, onSettings: () -> Unit, onConnect: () -> Unit) {
     val c = Ck.c
     val scans = model.scans
     val insets = WindowInsets.safeDrawing.asPaddingValues()
     Box(Modifier.fillMaxSize().background(c.bg)) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp, insets.calculateTopPadding() + 12.dp, 20.dp, insets.calculateBottomPadding() + 120.dp),
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp, insets.calculateTopPadding() + 12.dp, 20.dp, insets.calculateBottomPadding() + 170.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             item(key = "top") {
                 Column {
@@ -82,8 +84,8 @@ fun HomeScreen(model: AppModel, alerts: @Composable () -> Unit, onScan: () -> Un
                         Spacer(Modifier.weight(1f))
                         RoundIcon(R.drawable.ic_settings, "Settings", onSettings)
                     }
-                    T("Your rooms", Type.display, modifier = Modifier.padding(top = 22.dp, bottom = 4.dp))
-                    if (!scans.isNullOrEmpty()) T(if (scans.size == 1) "1 scan" else "${scans.size} scans", Type.body, c.soft)
+                    T("Your models", Type.display, modifier = Modifier.padding(top = 22.dp, bottom = 4.dp))
+                    if (!scans.isNullOrEmpty()) T(if (scans.size == 1) "1 capture" else "${scans.size} captures", Type.body, c.soft)
                 }
             }
             item(key = "alerts") { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { alerts() } }
@@ -95,8 +97,11 @@ fun HomeScreen(model: AppModel, alerts: @Composable () -> Unit, onScan: () -> Un
         }
         // Scan button floats over a soft fade so cards never collide with it.
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Brush.verticalGradient(0f to c.bg.copy(alpha = 0f), 0.4f to c.bg, 1f to c.bg))
-            .padding(20.dp, 28.dp, 20.dp, insets.calculateBottomPadding() + 16.dp)) {
-            Btn("Scan a room", onScan, Modifier.fillMaxWidth(), icon = R.drawable.ic_cube)
+            .padding(20.dp, 28.dp, 20.dp, insets.calculateBottomPadding() + 6.dp)) {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                Btn("Video to 3D", onVideo, Modifier.fillMaxWidth(), icon = R.drawable.ic_play)
+                Btn("Scan a room", onScan, Modifier.padding(top = 2.dp), Kind.QUIET, icon = R.drawable.ic_cube)
+            }
         }
     }
 }
@@ -122,8 +127,9 @@ private fun LinkChip(l: LinkState, onClick: () -> Unit) {
 private fun EmptyHome() {
     Card(Modifier.padding(top = 6.dp), pad = 26.dp) {
         Box(Modifier.size(64.dp).background(Ck.c.accentSoft, RoundedCornerShape(20.dp)), Alignment.Center) { Ic(R.drawable.ic_cube, Ck.c.accent, 30.dp) }
-        T("No rooms yet", Type.title, modifier = Modifier.padding(top = 20.dp))
-        T("Walk once around a room with the camera. It becomes a 3D model and a measured floor plan on your computer.", Type.body, Ck.c.soft, Modifier.padding(top = 6.dp))
+        T("Nothing here yet", Type.title, modifier = Modifier.padding(top = 20.dp))
+        T("Record or pick any video and this phone picks its best frames for your computer to turn into a 3D model. Or scan a room with AR for a measured floor plan.",
+            Type.body, Ck.c.soft, Modifier.padding(top = 6.dp))
     }
 }
 
@@ -138,8 +144,8 @@ fun bitmap(vararg keys: Any?, load: () -> Bitmap?): Bitmap? {
 private fun ScanCard(model: AppModel, s: ScanItem, onClick: () -> Unit, modifier: Modifier) {
     val c = Ck.c
     val (status, color) = stageText(s, model.link.paired)
-    val cover = bitmap(s.dir.path, s.stage == Stage.READY) { model.cover(s) }
-    val topView = s.stage == Stage.READY && model.resultFile(s.id, "topdown.png").exists()
+    val cover = bitmap(s.dir.path, s.stage == Stage.READY, s.stage == Stage.PREPARING) { model.cover(s) }
+    val topView = s.stage == Stage.READY && (model.resultFile(s.id, "topdown.png").exists() || model.resultFile(s.id, "preview.png").exists())
     Card(modifier.semantics { contentDescription = "${s.name}, ${s.date}. $status." }, onClick, 0.dp) {
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)).background(if (topView) Color(0xFF15181B) else c.surface2), Alignment.Center) {
             if (cover != null) Image(cover.asImageBitmap(), null, Modifier.fillMaxSize().padding(if (topView) 16.dp else 0.dp), contentScale = if (topView) ContentScale.Fit else ContentScale.Crop)
@@ -148,10 +154,13 @@ private fun ScanCard(model: AppModel, s: ScanItem, onClick: () -> Unit, modifier
         }
         Column(Modifier.padding(18.dp, 14.dp, 18.dp, 16.dp).animateContentSize()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (s.video) Ic(R.drawable.ic_play, c.soft, 16.dp)
+                if (s.video) Spacer(Modifier.width(6.dp))
                 T(s.name, Type.head, modifier = Modifier.weight(1f), maxLines = 1)
                 T(s.date, Type.small, c.soft, maxLines = 1)
             }
             Status(status, color, Modifier.padding(top = 6.dp))
+            if (s.stage == Stage.PREPARING) ProgressBar(model.preparing[s.dir.path] ?: 0f, Modifier.padding(top = 12.dp))
             if (s.stage == Stage.SENDING || s.stage == Stage.PROCESSING || s.stage == Stage.QUEUED) ProgressBar(s.progress, Modifier.padding(top = 12.dp))
         }
     }

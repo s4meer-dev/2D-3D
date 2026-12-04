@@ -53,8 +53,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.capturekit.sample.R
 
-val CardShape = RoundedCornerShape(22.dp)
-val ButtonShape = RoundedCornerShape(18.dp)
+val CardShape = RoundedCornerShape(20.dp)
+val ButtonShape = RoundedCornerShape(16.dp)
 
 @Composable
 fun T(text: String, style: TextStyle = Type.body, color: Color = Ck.c.ink, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE, align: TextAlign? = null) =
@@ -79,7 +79,7 @@ enum class Kind { PRIMARY, TONAL, QUIET, DANGER }
 fun Btn(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, kind: Kind = Kind.PRIMARY, enabled: Boolean = true, @DrawableRes icon: Int? = null) {
     val c = Ck.c
     val bg = when { !enabled -> c.surface2; kind == Kind.PRIMARY -> c.accent; kind == Kind.TONAL -> c.accentSoft; else -> Color.Transparent }
-    val fg = when { !enabled -> c.soft; kind == Kind.PRIMARY -> c.onAccent; kind == Kind.DANGER -> c.bad; kind == Kind.TONAL -> c.ink; else -> c.accent }
+    val fg = when { !enabled -> c.soft; kind == Kind.PRIMARY -> c.onAccent; kind == Kind.DANGER -> c.bad; kind == Kind.TONAL -> c.accent; else -> c.accent }
     Row(modifier.press(onClick, enabled = enabled).background(bg, ButtonShape).heightIn(min = 54.dp).padding(horizontal = 20.dp, vertical = 14.dp),
         Arrangement.Center, Alignment.CenterVertically) {
         if (icon != null) { Ic(icon, fg, 20.dp); Spacer(Modifier.width(10.dp)) }

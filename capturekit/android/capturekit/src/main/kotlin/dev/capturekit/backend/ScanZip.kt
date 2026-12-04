@@ -1,6 +1,7 @@
 package dev.capturekit.backend
 
 import dev.capturekit.upload.UploadPlan
+import dev.capturekit.video.FrameSet
 import java.io.File
 import java.io.IOException
 import java.util.zip.CRC32
@@ -29,17 +30,27 @@ object ScanZip {
     /** Writes [out] (via a temporary file, so a half-written zip is never left behind). Blocking. */
     fun pack(bundle: File, out: File) {
         val manifest = File(bundle, UploadPlan.MANIFEST)
-        val paths = listed(manifest.readText())
+        packFiles(bundle, UploadPlan.MANIFEST, listed(manifest.readText()), out)
+    }
+
+    /** A frame set (video frames, `frames.json` first): same archive rules as a scan. Blocking. */
+    fun packFrameSet(dir: File, out: File) {
+        val info = FrameSet.read(File(dir, FrameSet.MANIFEST).readText()) ?: throw IOException("frames.json is not a frame set")
+        packFiles(dir, FrameSet.MANIFEST, info.files.sorted(), out)
+    }
+
+    /** [first] (the manifest) then [paths] inside [root], into [out]. */
+    fun packFiles(root: File, first: String, paths: List<String>, out: File) {
         if (paths.isEmpty()) throw IOException("the manifest lists no files")
-        val root = bundle.canonicalPath + File.separator
+        val base = root.canonicalPath + File.separator
         val tmp = File(out.parentFile, out.name + ".tmp")
         out.parentFile?.mkdirs()
         try {
             ZipOutputStream(tmp.outputStream().buffered(1 shl 16)).use { z ->
-                put(z, UploadPlan.MANIFEST, manifest)
+                put(z, first, File(root, first))
                 for (p in paths) {
-                    val f = File(bundle, p)
-                    if (!f.canonicalPath.startsWith(root)) throw IOException("file outside the scan: $p")
+                    val f = File(root, p)
+                    if (!f.canonicalPath.startsWith(base)) throw IOException("file outside the scan: $p")
                     put(z, p, f)
                 }
             }
