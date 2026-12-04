@@ -1,5 +1,8 @@
 name: Charter Check
 
+# Fast Python gate for the tools (lint + format). The full tools tests need the C++ core and
+# run in ci.yml ("python (ruff + pytest)"). This repo has no charter and no `light` marker:
+# the earlier copy of roomscan-recon's workflow could only fail here.
 on:
   push:
     branches: [main]
@@ -8,22 +11,21 @@ on:
 
 jobs:
   test:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     env:
-      # CI environment variables
       CI: true
       RUNNING_IN_CI: "true"
+    defaults:
+      run:
+        working-directory: capturekit/tools
     steps:
     - uses: actions/checkout@v4
-    - name: Set up Python
-      uses: actions/setup-python@v5
+    - uses: astral-sh/setup-uv@v10.4.2
       with:
         python-version: "3.12"
     - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install pytest ruff
-    - name: Run light tests
-      run: python -m pytest -m light -v
+      run: uv sync --locked --extra dev
     - name: Run ruff check
-      run: ruff check
+      run: uv run ruff check .
+    - name: Run ruff format check
+      run: uv run ruff format --check .
