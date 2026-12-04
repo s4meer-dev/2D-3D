@@ -6,8 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 COMPOSE=(docker compose -f "$PWD/docker-compose.yml")  # absolute: the trap may run from another directory
-CKIT="${CKIT:-../tools/.venv/bin/ckit}"
-PYTHON="${PYTHON:-$(dirname "$CKIT")/python}"
+# Absolute paths: the bridge starts its jobs from its own work folder, where a relative path breaks.
+CKIT="${CKIT:-$PWD/../tools/.venv/bin/ckit}"
+PYTHON="${PYTHON:-$(cd "$(dirname "$CKIT")" && pwd)/python}"
 WORK="${WORK:-$(mktemp -d)}"
 BRIDGE_PID=""
 trap '[ -z "$BRIDGE_PID" ] || kill "$BRIDGE_PID" 2>/dev/null || true; "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true' EXIT
